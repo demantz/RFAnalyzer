@@ -38,7 +38,8 @@ class TestPrivateSettings {
         val password = stringPreferencesKey("kiwiSdrPassword")
         val positionMode = stringPreferencesKey("locationPositionModeEnum")
         val fps = intPreferencesKey("maxFrameRate")
-        main.edit { it[locator] = "JN49hl"; it[password] = "secret"; it[positionMode] = "LOCATOR"; it[fps] = 45 }
+        val listApplied = stringPreferencesKey("digitalStationListApplied") // names the country
+        main.edit { it[locator] = "JN49hl"; it[password] = "secret"; it[positionMode] = "LOCATOR"; it[fps] = 45; it[listApplied] = "1794827173|R1:DE" }
 
         val private = PreferenceDataStoreFactory.create(scope = scope, migrations = listOf(PrivateSettingsMigration(main))) {
             File(tmp.root, "private.preferences_pb")
@@ -47,11 +48,13 @@ class TestPrivateSettings {
         assertEquals("JN49hl", moved[locator])
         assertEquals("secret", moved[password])
         assertEquals("LOCATOR", moved[positionMode])
+        assertEquals("1794827173|R1:DE", moved[listApplied])
         assertNull(moved[fps])                       // not private: stays where it was
 
         val left = main.data.first()
         assertNull(left[locator])
         assertNull(left[password])
+        assertNull(left[listApplied])
         assertEquals(45, left[fps])
         scope.cancel()
     }

@@ -100,6 +100,9 @@ object MeshCoreChannelRegistry {
 
     /** MeshCore MAX_CHANNEL_NAME is 32 bytes; names are hashed as UTF-8. */
     const val MAX_CHANNEL_NAME_BYTES = 32
+    /** Channels the user may add: each costs an HMAC on every group frame of its hash byte, on the
+     *  binder thread, and a paste could otherwise add thousands. */
+    const val MAX_CUSTOM_CHANNELS = 200
 
     /** Preloaded hashtag channels: firmware/community defaults plus a few well-documented ones.
      *  Stored without the leading '#' (added by [MeshCoreChannel.fromHashtag]). */
@@ -144,6 +147,7 @@ object MeshCoreChannelRegistry {
         val customs = customNames
             .map { it.trim() }
             .filter { it.isNotEmpty() && normalizedHashtag(it).toByteArray(Charsets.UTF_8).size <= MAX_CHANNEL_NAME_BYTES }
+            .take(MAX_CUSTOM_CHANNELS)
             .map { MeshCoreChannel.fromHashtag(it) }
         userBuckets = bucket(defaultChannels() + customs)
         customChannelsApplied.complete(Unit)

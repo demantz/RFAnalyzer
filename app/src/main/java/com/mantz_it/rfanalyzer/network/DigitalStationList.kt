@@ -69,8 +69,33 @@ object DigitalStationList {
 
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
-    /** The list in [bytes], or null if it can't be read or is of a newer format. */
-    fun parse(bytes: ByteArray): StationListFile? = decode(bytes)?.takeIf { it.format <= SUPPORTED_FORMAT }
+    /** The list in [bytes], or null if it can't be read, is of a newer format or carries an
+     *  implausible version (see [isPlausible]). */
+    fun parse(bytes: ByteArray, nowMs: Long = System.currentTimeMillis()): StationListFile? =
+        decode(bytes)?.takeIf { it.format <= SUPPORTED_FORMAT && isPlausible(it, nowMs) }?.withValidEntries()
+
+    /** The published list is about 30 KB with a hundred entries. */
+    internal const val MAX_LIST_BYTES = 2 * 1024 * 1024
+    internal const val MAX_ENTRIES = 10_000
+    /** A list's version is the build time of the list in Unix seconds. One from the future would win
+     *  against every later list and the copy in every app update: a day of clock error is allowed. */
+    private const val MAX_VERSION_AHEAD_SECONDS = 24 * 3600L
+
+    /** Whether [list]'s version is a time that has come (to a day): see [MAX_VERSION_AHEAD_SECONDS]. */
+    internal fun isPlausible(list: StationListFile, nowMs: Long): Boolean =
+        list.version in 0..(nowMs / 1000 + MAX_VERSION_AHEAD_SECONDS) && list.stations.size <= MAX_ENTRIES
+
+    /** Entries that fit what a station row and the tuning code take; anything else is left out. */
+    private fun StationListFile.withValidEntries(): StationListFile {
+        val valid = stations.filter { e ->
+            e.id.length in 1..100 && e.name.length in 1..200 && (e.notes?.length ?: 0) <= 2_000 &&
+                e.frequency in 1..100_000_000_000L && e.bandwidth in 0..20_000_000 &&
+                e.countries.size <= 300 && e.regions.size <= 3 && e.countries.all { it.length <= 3 } &&
+                (e.params?.toString()?.length ?: 0) <= 4_000
+        }
+        if (valid.size != stations.size) Log.w(TAG, "withValidEntries: ${stations.size - valid.size} entries left out")
+        return if (valid.size == stations.size) this else copy(stations = valid)
+    }
 
     private fun decode(bytes: ByteArray): StationListFile? = try {
         json.decodeFromString(StationListFile.serializer(), bytes.decodeToString())
@@ -84,13 +109,14 @@ object DigitalStationList {
      * list it has, which is no error (an update of the format must not make older apps report one
      * every time they check). Throws if the download is no station list at all.
      */
-    fun fromDownload(bytes: ByteArray): StationListFile? {
+    fun fromDownload(bytes: ByteArray, nowMs: Long = System.currentTimeMillis()): StationListFile? {
         val list = decode(bytes) ?: throw IOException("Not a station list")
         if (list.format > SUPPORTED_FORMAT) {
             Log.i(TAG, "fromDownload: format ${list.format} is newer than $SUPPORTED_FORMAT - keeping the current list")
             return null
         }
-        return list
+        if (!isPlausible(list, nowMs)) throw IOException("Station list version ${list.version} or size ${list.stations.size} is implausible")
+        return list.withValidEntries()
     }
 
     /** Downloads the published list; throws on a network error or if it is no station list, null for a newer format. */
@@ -100,7 +126,7 @@ object DigitalStationList {
         connection.readTimeout = 15_000
         try {
             if (connection.responseCode != HttpsURLConnection.HTTP_OK) throw IOException("HTTP ${connection.responseCode} from ${URL(url).host}")
-            val bytes = connection.inputStream.use { it.readBytes() }
+            val bytes = connection.inputStream.use { it.readBytesLimited(MAX_LIST_BYTES) }
             fromDownload(bytes)?.let { it to bytes }
         } finally {
             connection.disconnect()

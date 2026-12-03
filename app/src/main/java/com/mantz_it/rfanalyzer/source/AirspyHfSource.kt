@@ -67,6 +67,20 @@ class AirspyHfSource : UsbSdrSource<AirspyHFDevice>(UsbSdrType.AIRSPYHF, TAG, Fl
         Log.i(TAG, "open: AirspyHF Board Version String: ${versionString ?: "<unknown>"}")
     }
 
+    override var sampleRate: Int
+        get() = super.sampleRate
+        set(newSampleRate) {
+            // airspyhf_set_samplerate() while streaming switches the device to the new rate, but
+            // it keeps the old rate's filter: after 192 -> 768 kSps only the middle ~170 kHz came
+            // through (HF+ firmware R3.0.6). Bracketed by stop/start RX, the device applies all of
+            // it, as at a start. getPacket() waits through the gap.
+            synchronized(streamLock) {
+                device?.stopRX()
+                super.sampleRate = newSampleRate
+                if (samplingActive) device?.startRX()
+            }
+        }
+
     override fun applySampleRate(device: AirspyHFDevice, sampleRate: Int): Boolean = device.setSampleRate(sampleRate)
 
     override fun applyFrequency(device: AirspyHFDevice, frequency: Long) {

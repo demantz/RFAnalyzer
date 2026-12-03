@@ -79,8 +79,8 @@ class Resampler(
             }
 
             val inRate = inputSamples.sampleRate
-            if (inRate == 0) {
-                Log.d(LOGTAG, "run: inputSamples.sampleRate == 0. skipping..")
+            if (inRate <= 0) {
+                Log.d(LOGTAG, "run: inputSamples.sampleRate == $inRate. skipping..")
                 inputReturnQueue.offer(inputSamples)
                 continue
             }
@@ -90,6 +90,13 @@ class Resampler(
                 Log.d(LOGTAG, "run: (Re)creating resampler: new rates: inRate=$inRate, outRate=$outputSampleRate")
                 // Limit the maximum interpolation factor to 10000 to keep memory usage of filter bank in bounds:
                 val (interpolation, decimation) = RationalResampler.limitDenominator(outputSampleRate, inRate, 10000)
+                if (interpolation <= 0 || decimation <= 0) {
+                    // A rate no resampler can serve (some 20000 times the output rate): the packets
+                    // are dropped - a throw here would end the app.
+                    Log.w(LOGTAG, "run: cannot resample $inRate Sps to $outputSampleRate Sps. skipping..")
+                    inputReturnQueue.offer(inputSamples)
+                    continue
+                }
                 val error = kotlin.math.abs(outputSampleRate.toDouble() / inRate - interpolation.toDouble() / decimation)
                 Log.d(LOGTAG, "run: (Re)creating resampler: interpolation=$interpolation, decimation=$decimation (error=$error or ${(outputSampleRate*error).toInt()} Sps)")
                 resampler?.close() // release the outgoing instance's native resources before replacing it

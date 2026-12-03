@@ -12,11 +12,15 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="datastore/rf_analyzer_private.preferences_pb" />
+        <!-- DataStore writes the new file next to it first, then moves it in place -->
+        <exclude domain="file" path="datastore/rf_analyzer_private.preferences_pb.tmp" />
         <exclude domain="file" path="recordings/" />
         <exclude domain="file" path="rfanalyzer.log" />
         <exclude domain="database" path="digital_packets_db" />
         <exclude domain="database" path="digital_packets_db-wal" />
         <exclude domain="database" path="digital_packets_db-shm" />
+        <!-- the rollback journal, used instead of the WAL on some devices -->
+        <exclude domain="database" path="digital_packets_db-journal" />
     </cloud-backup>
     <device-transfer>
         <!-- No excludes: everything moves to the new device. -->

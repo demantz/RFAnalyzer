@@ -1,6 +1,6 @@
 # Privacy Policy
 
-*Last updated: November 13, 2026*
+*Last updated: November 20, 2026*
 
 This policy covers the apps RF Analyzer and RF Analyzer Digital Extension by Dennis Mantz
 (DM4NTZ). Contact: rfanalyzerapp -at- gmail.com (see also the [Imprint](./imprint.md)).
@@ -15,11 +15,13 @@ used only to answer it.
 **Data on your device.** Settings, bookmarks, station lists, recordings and the packets decoded
 in the Digital tab are stored on your device only. Uninstalling the app, or clearing its storage
 in Android's settings, deletes all of it. Recordings and exports leave the device only where you
-share or save them.
+share or save them. The same holds for the app's log file, which is written only while you turn
+logging on; it can contain file names, server addresses and bookmarks.
 
-**Backups.** If backups are turned on, Android includes RF Analyzer's settings and bookmarks in
-your device backup in your Google account. Your location, the KiwiSDR password, your recordings,
-the decoded packets and the app's log file are left out of it. When you move to a new phone
+**Backups.** If backups are turned on, Android includes RF Analyzer's settings (among them the
+MeshCore channels you added) and bookmarks (with the list of your recordings: name, frequency,
+time) in your device backup in your Google account. Your location, the KiwiSDR password, the
+recording files, the decoded packets and the app's log file are left out of it. When you move to a new phone
 directly from the old one (by cable or Wi-Fi), Android copies all of the app's data to the new
 phone.
 
@@ -27,7 +29,8 @@ phone.
 language) to choose band plans and station lists. Optionally you can choose your country, enter a
 grid locator or allow access to the device location (approximate, to about 2 km), for the maps,
 distances and nearby stations. Your location stays on your device: it is not sent anywhere and not
-included in backups.
+included in backups. Only the entries of the digital station list that apply to your country are
+added to your bookmarks, so a backup of the bookmarks reflects which country that was.
 
 **Internet connections.** RF Analyzer connects only to the servers below. Each of them sees your
 IP address and what is requested, under its own privacy policy:
@@ -39,7 +42,8 @@ IP address and what is requested, under its own privacy policy:
   automatically) and, if you enable them, EiBi (afu-base.de), POTA (pota.app) and SOTA
   (sota.org.uk)
 - Google's time servers (time.android.com, time.google.com) for FT8's clock correction
-- Google Play, for purchases (Google Play version)
+- Google Play, for purchases (Google Play version). Google's billing library, which handles them,
+  also reports technical information about the purchase process to Google.
 
 The user manual is part of the app and loads nothing from the internet. Links you tap (for
 example QRZ.com, aprs.fi or FlightAware) open in your browser.

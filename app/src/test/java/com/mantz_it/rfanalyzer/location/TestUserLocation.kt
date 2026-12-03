@@ -131,19 +131,21 @@ class TestUserLocation {
     }
 
     @Test
-    fun theMapStartsOnTheLocatorTheDeviceFixTheCountryOrTheRegion() {
+    /** The first view is the country's (or region's), never the position's: its map tiles are
+     *  requested from the map server. The locator's square is drawn as home. */
+    fun theMapStartsOnTheCountryOrTheRegion() {
         val germany = GeoBounds(47.28, 5.86, 54.90, 15.02)
         val bounds = { code: String -> germany.takeIf { code == "DE" } }
         val guess = "DE" to CountrySource.NETWORK
 
         val locator = resolveUserLocation("", guess, PositionMode.LOCATOR, "JN49ij", "").mapHome(bounds)!!
-        assertEquals(locatorBounds("JN49ij"), locator.bounds)
-        assertEquals(locator.bounds, locator.square)
+        assertEquals(germany, locator.bounds)
+        assertEquals(locatorBounds("JN49ij"), locator.square)
         assertEquals("JN49ij", locator.label)
 
         val device = resolveUserLocation("", guess, PositionMode.DEVICE, "", "49.410,8.690,1000").mapHome(bounds)!!
         assertNull(device.square) // the live location dot is the map's own
-        assertTrue(device.bounds.south < 49.41 && device.bounds.north > 49.41 && device.bounds.west < 8.69 && device.bounds.east > 8.69)
+        assertEquals(germany, device.bounds)
 
         assertEquals(MapHome(germany), resolveUserLocation("", guess, PositionMode.NONE, "", "").mapHome(bounds))
         // a country without a box, and a region alone

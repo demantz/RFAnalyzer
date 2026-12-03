@@ -96,6 +96,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mantz_it.rfanalyzer.ui.composable.OverloadChip
 import com.mantz_it.rfanalyzer.analyzer.Demodulator
+import com.mantz_it.rfanalyzer.database.DemodulationSteps
 import com.mantz_it.rfanalyzer.database.Band
 import com.mantz_it.rfanalyzer.digiext.lora.meshcore.MeshCoreChannelsDialog
 import com.mantz_it.rfanalyzer.database.Station
@@ -595,7 +596,7 @@ fun DemodulationTabComposable(
                         // says which one a message came at). The persisted Setting<Int> and the step
                         // list need a concrete value; AnalyzerService maps 0 to the null of
                         // DigitalDemodParams.Pocsag.
-                        val pocsagBaudRateSteps = listOf(0, 512, 1200, 2400)
+                        val pocsagBaudRateSteps = DemodulationSteps.POCSAG_BAUD_RATES
                         OutlinedSteppedSlider(
                             label = "Baud Rate",
                             steps = pocsagBaudRateSteps,
@@ -634,7 +635,7 @@ fun DemodulationTabComposable(
                     }
                     DemodulationMode.RTTY -> {
                         val auto = DigitalDemodParams.Rtty.AUTO
-                        val rttyBaudRateSteps = listOf(auto, 45.45f, 50f, 75f, 100f)
+                        val rttyBaudRateSteps = DemodulationSteps.RTTY_BAUD_RATES
                         OutlinedSteppedSlider(
                             label = "Baud Rate",
                             steps = rttyBaudRateSteps,
@@ -644,7 +645,7 @@ fun DemodulationTabComposable(
                             helpSubPath = "rtty.html#controls-in-the-demodulation-tab",
                             onSelectedStepIndexChanged = { value -> demodulationTabActions.onRttyBaudRateChanged(rttyBaudRateSteps[value]) },
                         )
-                        val rttyFrequencyShiftSteps = listOf(auto, 85f, 170f, 450f, 850f)
+                        val rttyFrequencyShiftSteps = DemodulationSteps.RTTY_FREQUENCY_SHIFTS
                         OutlinedSteppedSlider(
                             label = "Frequency Shift",
                             steps = rttyFrequencyShiftSteps,
@@ -714,7 +715,7 @@ fun DemodulationTabComposable(
                     }
                     DemodulationMode.PSK31 -> {
                         val auto = DigitalDemodParams.Psk31.AUTO
-                        val psk31BaudRateSteps = listOf(auto, 31.25f, 62.5f, 125f)
+                        val psk31BaudRateSteps = DemodulationSteps.PSK31_BAUD_RATES
                         OutlinedSteppedSlider(
                             label = "Symbol Rate",
                             steps = psk31BaudRateSteps,
@@ -741,7 +742,7 @@ fun DemodulationTabComposable(
                     }
                     DemodulationMode.R09 -> {
                         val auto = DigitalDemodParams.R09.AUTO
-                        val r09BaudRateSteps = listOf(auto, 2400, 1200)
+                        val r09BaudRateSteps = DemodulationSteps.R09_BAUD_RATES
                         OutlinedSteppedSlider(
                             label = "Bit Rate",
                             steps = r09BaudRateSteps,

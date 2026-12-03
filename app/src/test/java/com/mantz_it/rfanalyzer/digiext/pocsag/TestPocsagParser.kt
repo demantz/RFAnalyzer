@@ -153,6 +153,22 @@ class TestPocsagParser {
         assertEquals("Max$d$d$d${d} of ISS at 10:15 UTC.", parsed.skyperMessage)
     }
 
+    /** The bit count and the damage list come with the packet: a count beyond the payload decodes
+     *  only the payload (it once sized the decode - OutOfMemoryError), a long damage list stays
+     *  cheap. */
+    @Test
+    fun aBitCountBeyondThePayloadDecodesOnlyThePayload() {
+        val page = parse(PocsagPacket(timestampMs = 1, frequencyHz = 466_075_000, raw = Bytes(byteArrayOf(0x12, 0x34, 0x56)), phy = PocsagPhy(1234567, 3, 1200, Int.MAX_VALUE)))
+        assertEquals(3, page.alphaMessage!!.length)
+        assertEquals(6, page.numericMessage!!.length)
+
+        val raw = Bytes(ByteArray(250) { 0x55 })
+        val started = System.nanoTime()
+        val damaged = parse(PocsagPacket(timestampMs = 1, frequencyHz = 466_075_000, raw = raw, phy = PocsagPhy(1234567, 3, 1200, 2000, damagedCodewords = (0 until 200_000).toList())))
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 1_000)
+        assertTrue(damaged.alphaMessage!!.all { it == PocsagParser.DAMAGED })
+    }
+
     @Test
     fun damageMarkStaysPrintable() {
         assertEquals("a${PocsagParser.DAMAGED}·b", "a${PocsagParser.DAMAGED}\u0001b".toPrintable())

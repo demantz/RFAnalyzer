@@ -274,15 +274,16 @@ LoRaWAN devices and packet BBSes and nodes send no position.
 
 - The first time you open a mode's map, it zooms to what was heard recently
   (in this session while the mode is received, else within a day of the newest).
-  Without any positions, it shows your area from [Settings → Location](settings.md#location):
-  your grid locator's square (drawn on the map as your home), your device's
-  location, or your country. After that it stays where you put it, also when
+  Without any positions, it shows your country from [Settings → Location](settings.md#location),
+  with your grid locator's square drawn as your home (the map starts on the
+  country, not on your position: the first map tiles are loaded from the map
+  server). After that it stays where you put it, also when
   new positions arrive. Each mode keeps its own map position while the app runs.
 - **Tap a marker** to see the object's latest data, its recent packets and its
   actions. Tap the card to close it. For APRS stations, **Follow** (in **⋯**)
   keeps the map on the moving station until you move the map yourself.
 - **Tap an empty spot** to show the map controls for a few seconds:
-  **Fit** zooms to the recent markers (to your area if there are none),
+  **Fit** zooms to the recent markers (to your country if there are none),
   **Paths** shows the tracks of moving objects, **All modes** shows the objects
   of every mode at once. The button at the bottom right moves the map to where
   the phone is right now, to about 2 km; it needs the location permission. For ADS-B, a colour
@@ -357,8 +358,8 @@ can't be undone.
 
 ## How Much Is Stored
 
-Packets are stored without a time limit, but for the modes with many packets the
-oldest are removed when a mode reaches its limit:
+Packets are stored without a time limit, but the oldest are removed when a mode
+reaches its limit:
 
 | Mode | Packets kept | About |
 |---|---|---|
@@ -366,10 +367,12 @@ oldest are removed when a mode reaches its limit:
 | ADS-B | 100 000 | 20 to 30 minutes near a busy airport |
 | FT8 | 200 000 | a day of continuous decoding on a busy band |
 | AX.25, LoRa | 100 000 each | days to weeks |
-| RTTY, PSK31, R09, POCSAG | all | |
+| POCSAG, R09 | 250 000 each | days of a busy channel, months of a quiet one |
+| RTTY, PSK31 | 100 000 transmissions each | months |
 
 The objects (stations, aircraft, ...) stay when their old packets are removed,
-with their counts and last known state.
+with their counts and last known state - up to 50 000 of each kind; beyond that,
+those heard longest ago are removed.
 
 ---
 

@@ -1,8 +1,10 @@
 package com.mantz_it.rfanalyzer.digiext.db
 
+import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
+import androidx.paging.flatMap
 import androidx.paging.map
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.digiext.specOf
@@ -55,6 +57,8 @@ const val K2K_LIST_LIMIT = 500
 
 private const val EXPORT_PAGE_SIZE = 500
 
+private const val TAG = "DigitalPacketRepository"
+
 /**
  * The search text of a stored row: every text leaf of [json] (a packet's `payloadJson` or a tracked
  * object's `stateJson`), plus [objectKey] and [extraTerms].
@@ -103,7 +107,7 @@ internal fun genericSearchText(
 private const val MAX_SEARCHABLE_NUMBER_LENGTH = 7
 
 /** Whether this array is a serialized byte array: non-empty and integers throughout. Stored JSON
- *  holds no other integer arrays - see [com.mantz_it.rfanalyzer.digiext.hexBytes]. */
+ *  holds no other integer arrays - see [com.mantz_it.rfanalyzer.digiext.exportable]. */
 internal fun JsonArray.isRawBytes(): Boolean =
     isNotEmpty() && all { it is JsonPrimitive && it !is JsonNull && !it.isString && it.longOrNull != null }
 
@@ -122,6 +126,18 @@ class DigitalPacketRepository @Inject constructor(
 
     /** A stored row as its mode's packet. */
     internal fun decode(entity: PacketEntity): StoredPacket<*, *> = specOf(entity.mode).fromRow(entity)
+
+    /** [decode], or null - logged - for a row that cannot be decoded: one bad row must not take a
+     *  list or an export down with it. */
+    private fun decodeOrNull(entity: PacketEntity): StoredPacket<*, *>? = try {
+        decode(entity)
+    } catch (e: Exception) {
+        Log.w(TAG, "Skipping undecodable ${entity.mode} row ${entity.id}", e)
+        null
+    } catch (e: StackOverflowError) {
+        Log.w(TAG, "Skipping undecodable ${entity.mode} row ${entity.id}", e)
+        null
+    }
 
     /** Whether rows of [spec]'s mode were written by an older parser - only true after an update. */
     internal suspend fun hasOutdated(spec: PacketSpec<*, *>): Boolean = dao.hasOutdated(spec.mode, spec.parserVersion)
@@ -142,7 +158,7 @@ class DigitalPacketRepository @Inject constructor(
         config = PagingConfig(pageSize = 100, initialLoadSize = 200, prefetchDistance = 50, enablePlaceholders = true),
         // Asked again for every new source, i.e. after every commit: a replay's window grows.
         pagingSourceFactory = { dao.paging(query.copy(currentFirst = currentFirst()).toSql()) },
-    ).flow.map { page -> page.map(::decode) }
+    ).flow.map { page -> page.flatMap { row -> listOfNotNull(decodeOrNull(row)) } }
 
     /** The newest (or, per [PacketQuery.newestFirst], oldest) [limit] packets of [spec]'s mode
      *  matching [query], kept current and decoded off the main thread. Bounded rather than paged:
@@ -185,7 +201,8 @@ class DigitalPacketRepository @Inject constructor(
                 val page = dao.query(query.toPageSql(EXPORT_PAGE_SIZE, after = last))
                 if (page.isEmpty()) break
                 for (row in page) {
-                    out.append(if (empty) "\n" else ",\n").append(decode(row).toExportJson().prependIndent("    "))
+                    val packet = decodeOrNull(row) ?: continue
+                    out.append(if (empty) "\n" else ",\n").append(packet.toExportJson().prependIndent("    "))
                     empty = false
                 }
                 last = page.last()

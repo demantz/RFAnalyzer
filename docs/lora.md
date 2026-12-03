@@ -217,7 +217,11 @@ every frame carries.
 
 - **Rows** are nodes, identified by their public key and shown with the name
   from their advert and an icon for their type: person (chat node), router
-  (repeater), globe (room server), sensor. A row with a speech bubble is a
+  (repeater), globe (room server), sensor. Name, type and position come only
+  from signed adverts, and an advert older than the one already known (a
+  recording played back) doesn't change them. Requests and discovery answers
+  that name a node's key carry no signature: they count as heard but change
+  nothing else about a node known from its adverts. A row with a speech bubble is a
   **group sender**: someone heard only through channel messages, known by the
   name they put in their messages. That name can't be verified, so a group
   sender is listed separately from a node of the same name.

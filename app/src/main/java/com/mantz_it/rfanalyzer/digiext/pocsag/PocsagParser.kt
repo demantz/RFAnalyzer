@@ -38,8 +38,9 @@ object PocsagParser {
 
     fun parse(raw: Bytes, phy: PocsagPhy): PocsagMessage {
         val payload = raw.toByteArray()
-        val alpha = decodeAlpha(payload, phy.bitCount, phy.damagedCodewords)
-        val numeric = decodeNumeric(payload, phy.bitCount, phy.damagedCodewords)
+        val damaged = phy.damagedCodewords.toSet()
+        val alpha = decodeAlpha(payload, phy.bitCount, damaged)
+        val numeric = decodeNumeric(payload, phy.bitCount, damaged)
         val skyper = SkyperDecoder.classify(alpha)
         return PocsagMessage(
             alphaMessage = alpha,
@@ -55,9 +56,10 @@ object PocsagParser {
      * always run: the same bitstream is valid under either reading, and the function bits are only
      * a convention, not a reliable discriminator - so the choice is left to the UI.
      */
-    internal fun decodeAlpha(payload: ByteArray, bitCount: Int, damaged: List<Int> = emptyList()): String? {
+    internal fun decodeAlpha(payload: ByteArray, bitCount: Int, damaged: Collection<Int> = emptySet()): String? {
         if (bitCount <= 0) return null
-        val numChars = bitCount / 7
+        // The bit count comes with the packet: it is believed only as far as the payload reaches.
+        val numChars = minOf(bitCount, payload.size * 8) / 7
         val sb = StringBuilder(numChars)
         for (i in 0 until numChars) {
             sb.append(if (touchesDamage(damaged, 7 * i, 7)) DAMAGED else (rev7(get7(payload, i)).toInt() and 0x7F).toChar())
@@ -66,7 +68,7 @@ object PocsagParser {
     }
 
     /** 4-bit BCD with special-character table (multimon-ng print_msg_numeric). */
-    internal fun decodeNumeric(payload: ByteArray, bitCount: Int, damaged: List<Int> = emptyList()): String? {
+    internal fun decodeNumeric(payload: ByteArray, bitCount: Int, damaged: Collection<Int> = emptySet()): String? {
         if (bitCount <= 0) return null
         val numDigits = minOf(bitCount / 4, payload.size * 2)
         val sb = StringBuilder(numDigits)
@@ -77,9 +79,13 @@ object PocsagParser {
         return sb.toString()
     }
 
-    /** Whether payload bits [start] until [start] + [length] overlap a damaged codeword. */
-    private fun touchesDamage(damaged: List<Int>, start: Int, length: Int): Boolean =
-        damaged.any { k -> start < (k + 1) * CODEWORD_BITS && k * CODEWORD_BITS < start + length }
+    /** Whether payload bits [start] until [start] + [length] overlap a damaged codeword - looked up
+     *  per codeword those bits fall into, so a long list costs nothing per character. */
+    private fun touchesDamage(damaged: Collection<Int>, start: Int, length: Int): Boolean {
+        if (damaged.isEmpty()) return false
+        for (k in start / CODEWORD_BITS..(start + length - 1) / CODEWORD_BITS) if (k in damaged) return true
+        return false
+    }
 
     /** Extract the n-th 7-bit word from a packed byte array (big-endian nibbles). */
     private fun get7(buf: ByteArray, n: Int): Byte {

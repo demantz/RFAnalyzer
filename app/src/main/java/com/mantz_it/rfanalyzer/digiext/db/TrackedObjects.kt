@@ -53,8 +53,10 @@ enum class ObjectKind(val mode: DigitalMode, /** What one is called in menus. */
  * callsign, per capcode, per node id, however many months apart the sightings are.
  *
  * This table, not the raw packet table, is "the collection": it stays in the tens of thousands of
- * rows where the raw table runs to millions, which is why raw packets need a retention budget and
- * this does not.
+ * rows where the raw table runs to millions. It has a limit all the same,
+ * [MAX_TRACKED_OBJECTS_PER_KIND], beyond which those heard longest ago are removed: every frame
+ * with a new address makes a new object, and a transmitter inventing addresses would otherwise
+ * grow it - and the lists reading it - without end.
  *
  * The columns are the bookkeeping every kind of object shares, owned by [ObjectStore]; [stateJson]
  * holds only what is specific to the kind (its [ObjectFamily]'s state class), never a copy of a
@@ -66,6 +68,9 @@ enum class ObjectKind(val mode: DigitalMode, /** What one is called in menus. */
  * may hold fewer.
  */
 internal const val TRACKED_OBJECTS_TABLE = "tracked_objects"
+
+/** The most objects one kind keeps - and the most one object list reads ([ObjectQuery.toSql]). */
+internal const val MAX_TRACKED_OBJECTS_PER_KIND = 50_000
 
 @Entity(
     tableName = TRACKED_OBJECTS_TABLE,
@@ -149,6 +154,14 @@ interface TrackedObjectDao {
 
     @Query("DELETE FROM tracked_objects WHERE mode = :mode")
     suspend fun deleteByMode(mode: DigitalMode)
+
+    /** The last-seen time of the object of [kind] just beyond the [keep] heard most recently; null
+     *  while it has no more than [keep]. */
+    @Query("SELECT lastSeenMs FROM tracked_objects WHERE mode = :mode AND kind = :kind ORDER BY lastSeenMs DESC LIMIT 1 OFFSET :keep")
+    suspend fun findEvictionCutoff(mode: DigitalMode, kind: ObjectKind, keep: Int): Long?
+
+    @Query("DELETE FROM tracked_objects WHERE mode = :mode AND kind = :kind AND lastSeenMs <= :cutoff")
+    suspend fun deleteHeardUntil(mode: DigitalMode, kind: ObjectKind, cutoff: Long): Int
 
     @Query("DELETE FROM tracked_objects")
     suspend fun deleteAll()

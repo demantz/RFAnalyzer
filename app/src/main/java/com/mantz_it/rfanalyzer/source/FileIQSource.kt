@@ -18,8 +18,9 @@ import kotlin.math.min
  *
  * Module:      FileIQSource.kt
  * Description: Plays an IQ recording (a file or a content Uri) as if it were received: packets of
- *              1/20 s, paced in real time, stamped with the recording's start time plus their
- *              place in the file. Optionally starts over at the end (repeat).
+ *              1/20 s (at most MAX_PACKET_SAMPLES), paced in real time, stamped with the
+ *              recording's start time plus their place in the file. Optionally starts over at
+ *              the end (repeat).
  *
  * @author Dennis Mantz
  * Copyright (C) 2025 Dennis Mantz
@@ -73,11 +74,21 @@ class FileIQSource : IQSourceInterface {
         this.fileSampleRate = sampleRate
         this.fileFrequency = frequency
         this.fileFormat = fileFormat
-        this.packetSize = sampleRate * bytesPerSample / 20 // 20 packets per second
-        this.buffer = ByteArray(packetSize)
         this.recordingStartTimestamp = recordingStartTimestamp
+        // The rate comes from the user or the file's name: one beyond any source would size the
+        // buffers to an overflowing (negative) or exhausting length.
+        if (sampleRate !in 1..MAX_SAMPLE_RATE) {
+            initError = "Sample rate $sampleRate Sps is not supported (at most ${MAX_SAMPLE_RATE / 1_000_000} MSps)"
+            return false
+        }
+        initError = null
+        this.packetSize = (sampleRate / 20).coerceIn(1, MAX_PACKET_SAMPLES) * bytesPerSample // 20 packets per second, or more
+        this.buffer = ByteArray(packetSize)
         return true
     }
+
+    /** Why [init] refused its parameters; reported by [open], when the callback is known. */
+    private var initError: String? = null
 
     private fun reportError(msg: String) {
         callback?.onIQSourceError(this, msg) ?: Log.e(LOGTAG, "Callback is null when reporting Error ($msg)")
@@ -89,15 +100,16 @@ class FileIQSource : IQSourceInterface {
             val stream: InputStream = if (uri.scheme == "content")
                 contentResolver?.openInputStream(uri) ?: throw IOException("no stream for $uri")
             else
-                FileInputStream(uri.path)
+                FileInputStream(uri.path ?: throw IOException("no file path in $uri")) // a recording of the app's own
             inputStream = BufferedInputStream(stream)
             true
         } catch (e: IOException) {
             Log.e(LOGTAG, "openFile: Error while opening file: ${e.message}")
             reportError("Error while opening file: ${e.message}")
             false
-        } catch (e: SecurityException) {
-            Log.e(LOGTAG, "openFile: Security Exception: ${e.message}")
+        } catch (e: RuntimeException) {
+            // SecurityException, or whatever the file's provider throws
+            Log.e(LOGTAG, "openFile: ${e.javaClass.simpleName}: ${e.message}")
             reportError("Error while opening file: ${e.message}")
             false
         }
@@ -105,6 +117,7 @@ class FileIQSource : IQSourceInterface {
 
     override fun open(context: Context, callback: IQSourceInterface.Callback): Boolean {
         this.callback = callback // before reporting: reportError() only logs without it
+        initError?.let { reportError(it); return false }
         if (uri == null || contentResolver == null) {
             Log.e(LOGTAG, "open: Error: Uri or contentResolver are null")
             reportError("Error: File Source not correctly initialized")
@@ -252,15 +265,25 @@ class FileIQSource : IQSourceInterface {
         return appended
     }
 
-    private companion object {
-        const val LOGTAG = "FileIQSource"
+    companion object {
+        private const val LOGTAG = "FileIQSource"
+
+        /** The fastest rate a file is played at - that of the fastest source (HackRF, 20 MSps). */
+        const val MAX_SAMPLE_RATE = 20_000_000L
+
+        /**
+         * The most samples in one packet: that of the RTL-SDR and HackRF drivers (262144 bytes of
+         * 8-bit IQ). Every sample buffer of the analyzer is sized by the source's packet: with
+         * 1/20 s at 20 MSps (1 M samples) it took 290 MB of heap instead of 90 MB (with WFM).
+         */
+        const val MAX_PACKET_SAMPLES = 131_072
 
         /**
          * Reads until buffer is full or the stream ends. A single read() may return fewer bytes
          * without being at the end (BufferedInputStream stops when available() is 0, e.g. for a
          * pipe- or network-backed content provider); only a short count from here means end of file.
          */
-        fun readFully(stream: InputStream, buffer: ByteArray): Int {
+        internal fun readFully(stream: InputStream, buffer: ByteArray): Int {
             var total = 0
             while (total < buffer.size) {
                 val n = stream.read(buffer, total, buffer.size - total)

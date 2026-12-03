@@ -23,9 +23,15 @@ import kotlinx.serialization.json.Json
  * License: http://www.gnu.org/licenses/gpl.html GPL version 2 or higher
  */
 
-/** The one [Json] configuration for everything this database stores as JSON. `ignoreUnknownKeys`
- *  lets a row written by a newer build (with fields this one doesn't know) still decode. */
-internal val storageJson = Json { ignoreUnknownKeys = true }
+/**
+ * The one [Json] configuration for everything this database stores as JSON. `ignoreUnknownKeys`
+ * lets a row written by a newer build (with fields this one doesn't know) still decode.
+ *
+ * Non-finite floats are allowed: a telemetry value, a measured SNR or an extension-decoded value
+ * can be NaN or infinite, and strict JSON would refuse the whole packet. Only this app reads the
+ * stored JSON; the export writes them as null (see `exportable`).
+ */
+internal val storageJson = Json { ignoreUnknownKeys = true; allowSpecialFloatingPointValues = true }
 
 /**
  * Default cap on retained raw packets per mode; 0 means unlimited. Overridable per mode via
@@ -34,8 +40,9 @@ internal val storageJson = Json { ignoreUnknownKeys = true }
  * Packet rates differ by three orders of magnitude between modes, so one shared threshold cannot
  * serve them. The split is by *rate* and by how much a single raw packet is individually worth:
  *
- *  - Unlimited (POCSAG, R09, RTTY, PSK31): a few packets per second at most, and each decoded
- *    message is itself the artifact worth collecting. Even years of use stay in the tens of MB.
+ *  - Largest cap (POCSAG, R09, RTTY, PSK31): a few packets per second at most, and each decoded
+ *    message is itself the artifact worth collecting - months of typical use. Not unlimited: a
+ *    transmitter sending pages without pause (~70/s at 2400 Bd) would otherwise fill the storage.
  *  - Large cap (FT8, AX25, LORA): individually meaningful, but big rows and/or steady rates.
  *  - Small cap (RDS, ADSB): firehoses - RDS is a deterministic 11.4 groups/s, ADS-B runs 50-200
  *    frames/s - where an individual raw packet is nearly worthless on its own (one RDS group is a
@@ -52,7 +59,9 @@ val DigitalMode.defaultRetention: Int
         DigitalMode.FT8 -> 200_000     // ~467 B/row => ~89 MB, ~28 h at ~2 decodes/s
         DigitalMode.AX25 -> 100_000    // ~813 B/row => ~78 MB, ~140 h at ~0.2 frames/s
         DigitalMode.LORA -> 100_000    // ~711 B/row => ~68 MB, ~550 h at ~0.05 frames/s
-        DigitalMode.POCSAG, DigitalMode.R09, DigitalMode.RTTY, DigitalMode.PSK31 -> 0
+        DigitalMode.POCSAG -> 250_000  // ~816 B/row => ~200 MB, ~3 days at 1 page/s
+        DigitalMode.R09 -> 250_000     // ~427 B/row => ~105 MB
+        DigitalMode.RTTY, DigitalMode.PSK31 -> 100_000 // transmissions, ~299 B/row and up => ~30 MB
     }
 
 /**

@@ -1,5 +1,6 @@
 package com.mantz_it.rfanalyzer.digiext
 
+import androidx.core.os.BundleCompat
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -95,12 +96,15 @@ class DigitalExtensionConnection(
          * refuses the binding - its IPC permission is signature-level) and speaking this app's
          * protocol. [DigitalAvailability.READY] says nothing about the license.
          */
+        /** Whether the installed extension is signed with the same key as this app. */
+        fun isSignedLikeThisApp(context: Context): Boolean =
+            context.packageManager.checkSignatures(context.packageName, SERVICE_PACKAGE) == PackageManager.SIGNATURE_MATCH
+
         fun checkPackage(context: Context): DigitalAvailability {
             if (!DigitalFeatures.inBuild) return DigitalAvailability.NOT_IN_BUILD
             val pm = context.packageManager
             if (!isDigitalExtensionPackageInstalled(context)) return DigitalAvailability.NOT_INSTALLED
-            if (pm.checkSignatures(context.packageName, SERVICE_PACKAGE) != PackageManager.SIGNATURE_MATCH)
-                return DigitalAvailability.FOREIGN_SIGNATURE
+            if (!isSignedLikeThisApp(context)) return DigitalAvailability.FOREIGN_SIGNATURE
             val remoteVersion = try {
                 pm.getServiceInfo(ComponentName(SERVICE_PACKAGE, SERVICE_CLASS), PackageManager.GET_META_DATA).metaData
                     ?.getInt(PROTOCOL_VERSION_META_DATA, 0) ?: 0
@@ -172,11 +176,18 @@ class DigitalExtensionConnection(
         }
     }
 
-    /** The event's parcelled payload. A Bundle arriving over Binder has no class loader for app
-     *  classes, so the payload type's own has to be set before unparcelling. */
+    /** The event's parcelled payload, or null if it is none of type [T] or cannot be read. A Bundle
+     *  arriving over Binder has no class loader for app classes, so the payload type's own has to
+     *  be set before unparcelling. */
     private inline fun <reified T : Parcelable> Event.payload(): T? {
-        data?.classLoader = T::class.java.classLoader
-        return data?.getParcelable(Event.PAYLOAD_KEY)
+        val bundle = data ?: return null
+        bundle.classLoader = T::class.java.classLoader
+        return try {
+            BundleCompat.getParcelable(bundle, Event.PAYLOAD_KEY, T::class.java)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "onEvent: unreadable ${T::class.java.simpleName} payload", e)
+            null
+        }
     }
 
     fun canResolveDigitalExtensionService(context: Context): Boolean {
@@ -199,6 +210,14 @@ class DigitalExtensionConnection(
         if (!isDigitalExtensionPackageInstalled(context)) {
             Log.w(TAG, "bind: Digital Extension package is not installed.")
             _connectionState.value = ExtensionConnectionState.NOT_INSTALLED
+            return false
+        }
+        // Checked at every bind, not only at the first: the package may have been replaced since
+        // (the reconnect loop binds by component name). Samples go only to an extension signed
+        // with this app's key.
+        if (!isSignedLikeThisApp(context)) {
+            Log.e(TAG, "bind: the installed extension is signed with another key")
+            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
             return false
         }
         Log.d(TAG, "bind: Binding to Digital Extension Service...")
@@ -308,6 +327,12 @@ class DigitalExtensionConnection(
     }
 
     override fun onServiceConnected(name: ComponentName, service: IBinder) {
+        if (name.packageName != SERVICE_PACKAGE || !isSignedLikeThisApp(context)) {
+            Log.e(TAG, "onServiceConnected: $name is not the extension signed with this app's key")
+            unbind()
+            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
+            return
+        }
         try {
             control = IDigitalExtensionService.Stub.asInterface(service)
             val remoteVersion = control!!.getProtocolVersion()
@@ -378,7 +403,12 @@ class DigitalExtensionConnection(
     fun pushInputSamples(inputSamples: SamplePacket): Boolean {
         if (_connectionState.value != ExtensionConnectionState.CONNECTED) return false
         val writer = iqSharedMemoryInputWriter ?: return false
-        writer.write(inputSamples)
+        try {
+            writer.write(inputSamples)
+        } catch (e: RuntimeException) {
+            ringFailed("input", e)
+            return false
+        }
         // overwriteCount is the writer's lifetime count; report the growth since the last write.
         if (writer.overwriteCount != lastKnownInputRingOverwriteCount) {
             GlobalPerformanceData.incrementCounter("ring.inputWriterOverwrites", writer.overwriteCount - lastKnownInputRingOverwriteCount)
@@ -393,7 +423,27 @@ class DigitalExtensionConnection(
     fun pollOutputSamples(outputSamples: SamplePacket): Boolean {
         if (_connectionState.value != ExtensionConnectionState.CONNECTED) return false
         val reader = iqSharedMemoryOutputReader ?: return false
-        return reader.read(outputSamples)
+        return try {
+            reader.read(outputSamples)
+        } catch (e: RuntimeException) {
+            ringFailed("output", e)
+            false
+        }
+    }
+
+    /**
+     * The other process writes the rings' indices and sizes: one it left inconsistent (an index out
+     * of range, a capacity of 0) throws on the Scheduler's or the audio thread, which would end the
+     * app. The session is dropped instead, as for a dead binding.
+     */
+    private fun ringFailed(which: String, e: RuntimeException) {
+        Log.e(TAG, "The $which ring is inconsistent - dropping the session", e)
+        iqSharedMemoryInputWriter = null
+        iqSharedMemoryOutputReader = null
+        control = null
+        bound = false
+        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        safeUnbindService()
     }
 
     fun setDigitalDemodulationConfiguration(configuration: DigitalDemodulationConfiguration) {

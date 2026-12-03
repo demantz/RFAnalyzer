@@ -11,6 +11,7 @@ import com.mantz_it.rfanalyzer.digiext.OBJECT_FAMILIES
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,7 +103,8 @@ class DigitalStoreWriter @Inject constructor(
      * Never blocks; safe on a Binder thread.
      */
     internal fun submit(packet: Interpreted<*, *>) {
-        if (queue.trySend(Ingest(packet.row(), packet::fold, isUpdate = false)).isSuccess) return
+        val row = rowOf(packet) ?: return
+        if (queue.trySend(Ingest(row, packet::fold, isUpdate = false)).isSuccess) return
         if (dropped.incrementAndGet() % 1000 == 1L) Log.w(TAG, "Write queue full - ${dropped.get()} packet(s) dropped so far")
         OverloadMonitor.reportMissedDeadline("Packet database")
     }
@@ -114,7 +116,23 @@ class DigitalStoreWriter @Inject constructor(
      */
     internal suspend fun submitUpdate(reparsed: Reparsed<*, *>) {
         val packet = reparsed.interpreted
-        queue.send(Ingest(packet.row(), if (reparsed.newIdentity) packet::fold else null, isUpdate = true))
+        val row = rowOf(packet) ?: return
+        queue.send(Ingest(row, if (reparsed.newIdentity) packet::fold else null, isUpdate = true))
+    }
+
+    /**
+     * The packet's row, or null - logged - if it cannot be encoded. The callers are binder threads
+     * and the repository's coroutines, where a throw would end the process; a packet the parser
+     * produced but storage refuses is lost, nothing more.
+     */
+    private fun rowOf(packet: Interpreted<*, *>): PacketEntity? = try {
+        packet.row()
+    } catch (e: Exception) {
+        Log.e(TAG, "Could not store a ${packet.spec.mode} packet", e)
+        null
+    } catch (e: StackOverflowError) {
+        Log.e(TAG, "Could not store a ${packet.spec.mode} packet", e)
+        null
     }
 
     /** Returns once everything queued before this call has been committed. */
@@ -141,46 +159,69 @@ class DigitalStoreWriter @Inject constructor(
         done.await()
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
+    /** The writer loop. A batch that fails unexpectedly is logged and dropped; the loop goes on -
+     *  if it ended, nothing would be stored again until the process restarts. */
     private suspend fun run() {
         val packets = ArrayList<PacketEntity>()
         val updates = ArrayList<PacketEntity>()
         while (true) {
-            var op: Op? = queue.receive()
-            val deadlineNanos = System.nanoTime() + BATCH_WINDOW_MS * 1_000_000
-            var ingested = 0
-            while (op != null) {
-                when (op) {
-                    is Ingest -> {
-                        op.fold?.let { fold ->
-                            try { fold(objects) } catch (e: Exception) { Log.e(TAG, "Fold failed", e) }
+            try {
+                runBatch(packets, updates)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Batch failed (${packets.size} packets, ${updates.size} updates dropped)", e)
+                packets.clear()
+                updates.clear()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun runBatch(packets: MutableList<PacketEntity>, updates: MutableList<PacketEntity>) {
+        var op: Op? = queue.receive()
+        val deadlineNanos = System.nanoTime() + BATCH_WINDOW_MS * 1_000_000
+        var ingested = 0
+        while (op != null) {
+            when (op) {
+                is Ingest -> {
+                    op.fold?.let { fold ->
+                        try {
+                            fold(objects)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Fold failed", e)
+                        } catch (e: StackOverflowError) {
+                            Log.e(TAG, "Fold failed", e)
                         }
-                        if (op.isUpdate) updates += op.packet else packets += op.packet
-                        ingested++
                     }
-                    is Clear -> {
-                        commit(packets, updates)
-                        clearNow(op.mode)
-                        op.done.complete(Unit)
-                    }
-                    is Flush -> {
-                        commit(packets, updates)
-                        op.done.complete(Unit)
-                    }
+                    if (op.isUpdate) updates += op.packet else packets += op.packet
+                    ingested++
                 }
-                if (ingested >= MAX_BATCH_SIZE) break
-                val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000
-                if (remainingMs <= 0) break
-                // select { onReceive / onTimeout }, not withTimeoutOrNull around receive(): that can
-                // take an element from the channel in the instant the timeout fires and lose it
-                // silently (~0.3% of frames at ADS-B rates). select resolves the two atomically.
-                op = select<Op?> {
-                    queue.onReceive { it }
-                    onTimeout(remainingMs) { null }
+                // Completed whatever happens: a caller of clear()/flush() must not wait forever.
+                is Clear -> try {
+                    commit(packets, updates)
+                    clearNow(op.mode)
+                } finally {
+                    op.done.complete(Unit)
+                }
+                is Flush -> try {
+                    commit(packets, updates)
+                } finally {
+                    op.done.complete(Unit)
                 }
             }
-            commit(packets, updates)
+            if (ingested >= MAX_BATCH_SIZE) break
+            val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000
+            if (remainingMs <= 0) break
+            // select { onReceive / onTimeout }, not withTimeoutOrNull around receive(): that can
+            // take an element from the channel in the instant the timeout fires and lose it
+            // silently (~0.3% of frames at ADS-B rates). select resolves the two atomically.
+            op = select<Op?> {
+                queue.onReceive { it }
+                onTimeout(remainingMs) { null }
+            }
         }
+        commit(packets, updates)
     }
 
     private suspend fun commit(packets: MutableList<PacketEntity>, updates: MutableList<PacketEntity>) {
@@ -231,8 +272,9 @@ class DigitalStoreWriter @Inject constructor(
     }
 
     /**
-     * Trims each touched mode's packets back to its retention threshold, at most once per
-     * [EVICTION_INTERVAL_MS]. Tracked objects are never trimmed - see [TrackedObjectEntity].
+     * Trims each touched mode's packets back to its retention threshold and its kinds of tracked
+     * object back to [MAX_TRACKED_OBJECTS_PER_KIND] (those heard longest ago go), at most once per
+     * [EVICTION_INTERVAL_MS].
      */
     private suspend fun evictPacketsIfDue(now: Long) {
         if (now - lastEvictionMs < EVICTION_INTERVAL_MS) return
@@ -241,6 +283,15 @@ class DigitalStoreWriter @Inject constructor(
         val modes = pendingEvictionModes.toList()
         pendingEvictionModes.clear()
 
+        for (kind in ObjectKind.entries.filter { it.mode in modes }) {
+            try {
+                val cutoff = trackedObjectDao.findEvictionCutoff(kind.mode, kind, MAX_TRACKED_OBJECTS_PER_KIND) ?: continue
+                val removed = trackedObjectDao.deleteHeardUntil(kind.mode, kind, cutoff)
+                Log.w(TAG, "$kind: $removed object(s) heard longest ago removed (limit $MAX_TRACKED_OBJECTS_PER_KIND)")
+            } catch (e: Exception) {
+                Log.e(TAG, "Object eviction failed for $kind", e)
+            }
+        }
         for (mode in modes) {
             val threshold = appStateRepository.digitalPacketRetentionByMode[mode]?.value ?: continue
             if (threshold <= 0) continue // 0 = keep everything (see defaultRetention)

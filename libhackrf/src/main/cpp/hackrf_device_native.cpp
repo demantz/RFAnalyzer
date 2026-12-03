@@ -158,8 +158,10 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeVersionStringRead(
         return nullptr;
     }
 
-    char version[128];
-    int result = hackrf_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version));
+    // hackrf_version_string_read terminates the string at version[length]: one byte is kept for
+    // that (a device answering with the full length would otherwise write past the buffer).
+    char version[128] = {};
+    int result = hackrf_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version) - 1);
     if (result != HACKRF_SUCCESS) {
         LOGE("Failed to read hackrf version string, error: %d", result);
         return nullptr;

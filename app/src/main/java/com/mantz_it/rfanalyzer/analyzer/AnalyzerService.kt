@@ -147,6 +147,12 @@ class AnalyzerService : Service() {
         private const val USB_DROPOUT_RESTART_WINDOW_MS = 10_000L
         private const val BACKGROUND_FFT_FPS = 1f
         private const val BACKGROUND_SQUELCH_FFT_FPS = 10f
+        /** Sample buffers of the source's packet size besides the demodulator queue: the
+         *  Scheduler's FFT buffer, Demodulator, Resampler, AudioSink and the mode demodulators
+         *  (measured: ~10, low-performance mode's longer audio queue up to ~18). */
+        private const val START_EXTRA_SAMPLE_BUFFERS = 20
+        /** What the rest of the app may allocate meanwhile (UI, drawing, decoding). */
+        private const val START_HEAP_MARGIN_BYTES = 16L * 1_048_576
 
         // the running service, for UsbAttachActivity (same process)
         @Volatile
@@ -324,7 +330,21 @@ class AnalyzerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "onStartCommand")
-        when (intent?.action) {
+        if (intent == null) {
+            // Android restarted the (sticky) service after its process died while the analyzer
+            // ran. Every start of the app's own carries an intent, and the analyzer state didn't
+            // survive the process: nothing runs, but the old foreground notification ("RF Analyzer
+            // is running...") would stay until a start/stop. Remove it and stop being started (a
+            // bound activity keeps the service until it unbinds, as after any stop).
+            if (appStateRepository.analyzerRunning.value || appStateRepository.analyzerStartPending.value || waitingForUsbSdr)
+                return START_STICKY // a start of the app's own came first: carry on with it
+            Log.i(TAG, "onStartCommand: restarted by Android after the process died - nothing runs, stopping.")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            NotificationManagerCompat.from(this).cancel(1)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP_RECORDING -> {
                 // "Stop recording" on the notice shown when the app was swiped away during a
                 // recording: the app is gone, so the analyzer stops with the recording (which
@@ -394,6 +414,9 @@ class AnalyzerService : Service() {
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
+        // UsbAttachActivity runs in a task of its own, which ends as soon as it handed the SDR to
+        // this service - started just before for a plug-in with the app in the background.
+        if (rootIntent?.component?.className == UsbAttachActivity::class.java.name) return
         if (appStateRepository.anyRecordingRunning.value) {
             Log.i(TAG, "onTaskRemoved: app swiped away while recording - recording continues in the background")
             taskRemoved = true
@@ -563,6 +586,11 @@ class AnalyzerService : Service() {
         captureSessionRepository.endSession()
         source?.close()
         source = null
+        // Their buffers go now, not when the next start replaces them: that start would otherwise
+        // allocate a whole new pipeline while the old one is still reachable.
+        scheduler = null
+        demodulator = null
+        fftProcessor = null
         appStateRepository.sourceName.set("")
         appStateRepository.analyzerRunning.set(false)
         appStateRepository.analyzerStartPending.set(false)
@@ -630,7 +658,44 @@ class AnalyzerService : Service() {
         return startAnalyzer()
     }
 
-    private fun startScheduler(): Boolean {
+    /**
+     * Builds and starts the processing for the open source. A device without enough memory for
+     * the settings stops the analyzer and says what to lower, instead of crashing: on Play this
+     * was an OutOfMemoryError while allocating the sample buffers (Scheduler, Demodulator,
+     * AudioSink), on phones with 3-4 GB. [ensureHeapRoomForStart] finds it before anything is
+     * allocated; the catch is for what that estimate misses.
+     */
+    private fun startScheduler(): Boolean = try {
+        buildAndStartPipeline()
+    } catch (e: OutOfMemoryError) {
+        fftProcessor?.releaseUnstarted()
+        stopAnalyzer() // drops what was built
+        Log.e(TAG, "startScheduler: not enough memory for the analyzer (heap limit ${Runtime.getRuntime().maxMemory() / 1_048_576} MB) - stopped", e)
+        appStateRepository.emitAnalyzerEvent(AppStateRepository.AnalyzerEvent.OutOfMemory)
+        false
+    }
+
+    /**
+     * Throws an OutOfMemoryError if the Java heap lacks room for what this start allocates - before
+     * anything is allocated: running out halfway also hits the app's other threads (drawing, UI),
+     * which allocate in the same moment while the heap is full, and no catch saves those (seen on
+     * the Pixel 4a 5G with the heap filled up). Counted: the sample buffers, all of the source's
+     * packet size, the waterfall when it needs a new size (the old one is freed first), a margin.
+     */
+    private fun ensureHeapRoomForStart(samplesPerPacket: Int, fftSize: Int, waterfallRows: Int) {
+        val sampleBuffers = Scheduler.demodQueueSize(samplesPerPacket) + START_EXTRA_SAMPLE_BUFFERS
+        val oldWaterfall = appStateRepository.fftProcessorData.waterfallBuffer?.let { it.size.toLong() * it[0].size } ?: 0L
+        val needed = sampleBuffers * samplesPerPacket * 8L + // re and im floats
+                (waterfallRows.toLong() * fftSize - oldWaterfall).coerceAtLeast(0) + START_HEAP_MARGIN_BYTES
+        val runtime = Runtime.getRuntime()
+        fun free() = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+        if (free() >= needed) return
+        System.gc() // part of what counts as used may be garbage
+        if (free() < needed)
+            throw OutOfMemoryError("the analyzer needs ${needed / 1_048_576} MB, ${free() / 1_048_576} MB are free")
+    }
+
+    private fun buildAndStartPipeline(): Boolean {
         if(source == null) return false
 
         // Ensure that source sample rate is supported:
@@ -695,6 +760,9 @@ class AnalyzerService : Service() {
             appStateRepository.hydraSdrDeviceInfo.set((source as HydraSdrSource).deviceInfo)
         }
 
+        val waterfallRows = if(appStateRepository.enableLowPerformanceMode.value) 250 else 400
+        ensureHeapRoomForStart(source!!.packetSize / source!!.bytesPerSample, appStateRepository.fftSize.value, waterfallRows)
+
         // Create FftProcessor instance
         fftProcessor = FftProcessor(
             initialFftSize = appStateRepository.fftSize.value,
@@ -704,7 +772,7 @@ class AnalyzerService : Service() {
             initialChannelFrequencyRange = squelchChannelRange(),
             initialFftPaddingRatio = appStateRepository.fftPaddingRatio.value,
             fftProcessorData = appStateRepository.fftProcessorData,
-            waterfallBufferSize = if(appStateRepository.enableLowPerformanceMode.value) 250 else 400,
+            waterfallBufferSize = waterfallRows,
             fftPeakHold = appStateRepository.fftPeakHold.value,
             squelchGate = squelchGate,
             onChannelLevelChanged = { level ->

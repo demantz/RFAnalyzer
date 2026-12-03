@@ -81,6 +81,9 @@ data class MeshCoreNode(
     val modulation: LoraModulation? = null,
     /** SNR of the last frame heard from it, dB. */
     val snrDb: Float? = null,
+    /** The signed timestamp (unix seconds) of the advert that set [name], the node type and the
+     *  position; null until a verified advert was heard. */
+    val advertTimestamp: Long? = null,
 )
 
 /** The row's one-line preview, e.g. "ADVERT: Node" or "#test DMANTZ: Test123" (the channel isn't
@@ -99,16 +102,28 @@ internal val MeshCoreNodeFamily = ObjectFamily(
     idleTimeoutMs = LORA_IDLE_TIMEOUT_MS,
 )
 
-/** Folds a frame into its node; one without an identity is not folded (see [MeshCoreNode]). */
+/**
+ * Folds a frame into its node; one without an identity is not folded (see [MeshCoreNode]).
+ *
+ * What a node *is* - name, type, position - comes from its signed adverts only, and only from one
+ * whose signed timestamp is not older than the advert it has from before: a recorded advert played
+ * back later says nothing new (MeshCore nodes drop such a replay the same way). An anonymous request
+ * or a discovery response carries the node's key but no signature, so anyone can send one: for a
+ * node with a verified advert it is counted as heard and changes nothing else.
+ */
 internal suspend fun applyMeshCoreFrame(nodes: ObjectStore<MeshCoreNode>, frame: LoraFrame, message: MeshCorePacket) {
     val id = loraIdentityOf(message)
     if (id.isEmpty()) return // hash-addressed/opaque payload - no reliable identity, not folded
     nodes.update(id, frame.timestampMs, frame.knownFrequencyHz, create = ::MeshCoreNode) { node ->
+        val info = message.info
+        val verified = node.advertTimestamp != null
+        if (verified && info !is MeshCoreAdvert && info !is MeshCoreGroupText) return@update node
         val heard = node.copy(
             modulation = LoraModulation.of(frame.phy), snrDb = frame.phy.snrDb ?: node.snrDb, lastPayloadType = message.payloadType,
         )
-        when (val info = message.info) {
+        when (info) {
             is MeshCoreAdvert -> {
+                if (verified && info.timestamp < node.advertTimestamp!!) return@update heard
                 val hasPosition = info.hasLocation && isPlausiblePosition(info.latitude, info.longitude)
                 heard.copy(
                     name = info.name?.takeIf { it.isNotBlank() } ?: node.name,
@@ -117,6 +132,7 @@ internal suspend fun applyMeshCoreFrame(nodes: ObjectStore<MeshCoreNode>, frame:
                     isRoomServer = info.isRoomServer, isSensor = info.isSensor,
                     lat = if (hasPosition) info.latitude else node.lat,
                     lon = if (hasPosition) info.longitude else node.lon,
+                    advertTimestamp = info.timestamp,
                 )
             }
             is MeshCoreGroupText -> heard.copy(name = info.senderName, channelName = info.channelName, lastText = info.text)

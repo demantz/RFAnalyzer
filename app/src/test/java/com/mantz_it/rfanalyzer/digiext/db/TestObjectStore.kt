@@ -91,6 +91,53 @@ class TestObjectStore {
             ),
         )
 
+    /** A transmitter inventing addresses cannot fill the memory within one idle timeout. */
+    @Test
+    fun theWorkingSetIsBounded() = runBlocking {
+        val store = memoryObjectStore(ObjectFamily(ObjectKind.ADSB_AIRCRAFT, kotlinx.serialization.serializer<String>(), displayName = { key, _ -> key }))
+        val now = 1_794_532_908_000L
+        for (i in 0 until MAX_LIVE_OBJECTS + 1_000) store.update("%06X".format(i), now + i, null, nowMs = now + i, create = { "" }) { it }
+        store.commitTo(mutableMapOf())
+        store.evictIdle(now + MAX_LIVE_OBJECTS + 1_000)
+        store.publish()
+        assertEquals(MAX_LIVE_OBJECTS, store.live.value.size)
+        assertTrue(store.live.value.none { it.key == "000000" }) // the one touched longest ago went first
+    }
+
+    /** A packet stamped years ahead counts as heard now instead of staying the newest for good. */
+    @Test
+    fun aPacketFromTheFutureDoesNotFreezeTheObject() = runBlocking {
+        val store = memoryObjectStore(ObjectFamily(ObjectKind.POCSAG_PAGER, kotlinx.serialization.serializer<String>(), displayName = { key, _ -> key }))
+        val now = 1_794_532_908_000L
+        store.update("1", 4_102_444_800_000L, null, nowMs = now, create = { "" }) { "from 2100" }
+        store.update("1", now + 5_000, null, nowMs = now + 5_000, create = { "" }) { "genuine" }
+        val obj = store.liveObject("1")
+        assertEquals("genuine", obj.state)
+        assertEquals(now + 5_000, obj.lastSeenMs)
+        assertEquals(2, obj.packetCount)
+    }
+
+    /** A state that cannot be encoded is dropped from memory, not kept dirty to fail every commit. */
+    @Test
+    fun anObjectWhoseStateCannotBeStoredIsDropped() = runBlocking {
+        val refusing = object : kotlinx.serialization.KSerializer<String> {
+            override val descriptor = kotlinx.serialization.descriptors.PrimitiveSerialDescriptor("Refusing", kotlinx.serialization.descriptors.PrimitiveKind.STRING)
+            override fun serialize(encoder: kotlinx.serialization.encoding.Encoder, value: String) {
+                require(value != "bad") { "cannot store $value" }
+                encoder.encodeString(value)
+            }
+            override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder) = decoder.decodeString()
+        }
+        val store = memoryObjectStore(ObjectFamily(ObjectKind.POCSAG_PAGER, refusing, displayName = { key, _ -> key }))
+        store.update("1", 1_000, null, create = { "ok" }) { it }
+        store.update("2", 1_000, null, create = { "bad" }) { it }
+        assertEquals(listOf("1"), store.dirtyEntities().map { it.objectKey })
+        store.markClean()
+        store.publish()
+        assertEquals(listOf("1"), store.live.value.map { it.key })
+        assertTrue(store.dirtyEntities().isEmpty())
+    }
+
     @Test
     fun aNewProcessContinuesWhereTheLastOneStopped() = runBlocking {
         val rows = mutableMapOf<String, TrackedObjectEntity>()

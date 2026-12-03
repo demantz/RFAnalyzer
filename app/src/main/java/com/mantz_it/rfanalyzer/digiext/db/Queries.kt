@@ -251,14 +251,16 @@ private fun ObjectQuery.predicate(): Sql = Sql().apply {
         )
     }
     if (search.isNotEmpty()) and("searchText LIKE ? ESCAPE '\\'", likePattern(search))
-    if (withPositionOnly) and("lat IS NOT NULL AND lon IS NOT NULL")
+    // On the globe, not only known: a row written before positions were checked can hold any value.
+    if (withPositionOnly) and("lat BETWEEN -90 AND 90 AND lon BETWEEN -180 AND 180")
     if (keyPrefix != null) and("objectKey LIKE ? ESCAPE '\\'", escapeLike(keyPrefix) + "%")
 }
 
 internal fun ObjectQuery.toSql(): RoomRawQuery {
     val predicate = predicate()
     val order = if (ascending) "ASC" else "DESC"
-    return predicate.build("SELECT * FROM $TRACKED_OBJECTS_TABLE" + predicate.whereClause() + " ORDER BY ${sort.column} $order")
+    // Limited like the table itself: between the writer's eviction passes it can briefly hold more.
+    return predicate.build("SELECT * FROM $TRACKED_OBJECTS_TABLE" + predicate.whereClause() + " ORDER BY ${sort.column} $order LIMIT $MAX_TRACKED_OBJECTS_PER_KIND")
 }
 
 internal fun ObjectQuery.toCountSql(): RoomRawQuery {

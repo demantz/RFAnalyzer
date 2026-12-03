@@ -173,6 +173,15 @@ data class Schedule(
     val days: Set<Weekday> = emptySet(),
     val remarks: String? = null
 ) {
+    /** These times as HHMM between 0000 and 2400; anything else (an imported or downloaded file
+     *  may hold any text) becomes the whole day's bound. */
+    fun withValidTimes(): Schedule {
+        fun valid(time: String, default: String) = time.takeIf { it.length == 4 && it.all(Char::isDigit) && it.toInt() <= 2400 } ?: default
+        val start = valid(startTimeUtc, "0000")
+        val end = valid(endTimeUtc, "2400")
+        return if (start == startTimeUtc && end == endTimeUtc) this else copy(startTimeUtc = start, endTimeUtc = end)
+    }
+
     @Serializable
     enum class Weekday(val shortName: String, val fullName: String) {
         MONDAY("Mo", "Monday"),
@@ -444,6 +453,10 @@ interface BookmarkListDao {
     @Query("SELECT * FROM bookmarkLists WHERE name = :name AND (:type IS NULL OR type = :type) LIMIT 1")
     fun findByNameAndType(name: String, type: BookmarkListType?): Flow<BookmarkList?>
 
+    /** [findByNameAndType] once - inside a transaction, which a Flow's query would not see. */
+    @Query("SELECT * FROM bookmarkLists WHERE name = :name AND (:type IS NULL OR type = :type) LIMIT 1")
+    suspend fun findByNameAndTypeNow(name: String, type: BookmarkListType?): BookmarkList?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(bookmarkList: BookmarkList): Long
 
@@ -471,9 +484,6 @@ interface StationDao {
     /** The mode sheet's candidates: the stations of [modes] from [listSource] and the favorites. */
     @Query("SELECT * FROM stations WHERE mode IN (:modes) AND (source = :listSource OR favorite = 1)")
     fun getModeSheetStations(modes: List<DemodulationMode>, listSource: SourceProvider): Flow<List<Station>>
-
-    @Query("SELECT * FROM stations WHERE source = :source AND remoteHash IN (:hashes)")
-    suspend fun getBySourceAndHashes(source: SourceProvider, hashes: List<String>): List<Station>
 
     @Query("SELECT * FROM stations WHERE bookmarkListId IN (:bookmarkListIds)")
     fun getStationsByBookmarkListIds(bookmarkListIds: Set<Long>): Flow<List<Station>>
@@ -649,22 +659,28 @@ interface StationDao {
     @Query("DELETE FROM stations WHERE source = :source")
     suspend fun clearBySource(source: SourceProvider)
 
+    /**
+     * Replaces the rows of [source] with [stations], keeping the id (and so favorites and list
+     * references) of each station already there by its remote hash. No statement binds one variable
+     * per station: SQLite limits them (999 before 3.32), and a list may hold more.
+     */
     @Transaction
     suspend fun replaceAllBySource(stations: List<Station>, source: SourceProvider) {
-        val hashes = stations.mapNotNull { it.remoteHash }
-
-        val existing = getBySourceAndHashes(source, hashes)
-            .associateBy { it.remoteHash }
+        val existing = getAllBySource(source).filter { it.remoteHash != null }.associateBy { it.remoteHash }
 
         // insert id for all stations that are already in the db
         val entities = stations.map { station ->
-            val oldEntry = existing[station.remoteHash]
+            val oldEntry = station.remoteHash?.let { existing[it] }
             station.copy(id = oldEntry?.id ?: 0)
         }
 
         insertAll(entities)
-        deleteMissingForSource(source, hashes)
+        val kept = stations.mapNotNullTo(HashSet()) { it.remoteHash }
+        existing.values.filter { it.remoteHash !in kept }.map { it.id }.chunked(500).forEach { deleteByIds(it) }
     }
+
+    @Query("SELECT * FROM stations WHERE source = :source")
+    suspend fun getAllBySource(source: SourceProvider): List<Station>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(station: Station): Long
@@ -687,16 +703,6 @@ interface StationDao {
     @Query("DELETE FROM stations WHERE bookmarkListId = :bookmarkListId")
     suspend fun deleteByBookmarkList(bookmarkListId: Long)
 
-    @Query("""
-        DELETE FROM stations
-        WHERE source = :source
-          AND remoteHash IS NOT NULL
-          AND remoteHash NOT IN (:hashes)
-    """)
-    suspend fun deleteMissingForSource(
-        source: SourceProvider,
-        hashes: List<String>
-    )
 
 }
 

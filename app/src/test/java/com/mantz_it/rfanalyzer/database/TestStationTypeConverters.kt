@@ -27,4 +27,13 @@ class TestStationTypeConverters {
         assertEquals(1200, params!!.pocsag?.baudRate)
         assertEquals(52.5, converters.toCoordinates("""{"latitude":52.5,"longitude":13.4,"altitude":30}""")!!.latitude, 0.0)
     }
+
+    /** A schedule time that is no HHMM (from an imported or downloaded file) once crashed the edit
+     *  sheet; it is stored as the whole day's bound. */
+    @Test
+    fun scheduleTimesAreValidHhmm() {
+        assertEquals(Schedule(startTimeUtc = "0000", endTimeUtc = "2400"), Schedule(startTimeUtc = "abc", endTimeUtc = "99999999999999999999").withValidTimes())
+        assertEquals(Schedule(startTimeUtc = "0930", endTimeUtc = "1700"), Schedule(startTimeUtc = "0930", endTimeUtc = "1700").withValidTimes())
+        assertEquals("2400", Schedule(startTimeUtc = "0000", endTimeUtc = "2401").withValidTimes().endTimeUtc)
+    }
 }

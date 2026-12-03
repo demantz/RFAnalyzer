@@ -233,9 +233,7 @@ private const val TELEPRINTER_COLUMNS = 80
 /** A closed card shows text without its layout: no leading or doubled line breaks. Teletype text
  *  keeps its single line breaks (a weather report is a table), but loses blank lines. */
 private fun oneLineForPreview(text: String, mono: Boolean): String =
-    if (mono) text.trim().replace(BLANK_LINES, "\n") else oneLine(text)
-
-private val BLANK_LINES = Regex("(\\s*(\r\n|\r|\n)){2,}")
+    if (mono) text.trim().withoutBlankLines() else oneLine(text)
 
 /**
  * The header line's parts: the end sits at the right edge, a [warning] keeps its full width, the

@@ -34,8 +34,10 @@ object KiwiSdrPublicListFetcher {
     private val AUTH_TOKEN_REGEX = Regex("""x-kiwi-auth['"]\s*,\s*['"]([0-9a-fA-F]+)['"]""")
     private val ENTRY_START_REGEX = Regex("""<div[^>]+class=['"]cl-entry""")
     private val HREF_REGEX = Regex("""href=['"]https?://([^:'"/]+)(?::(\d+))?['"]""")
-    private val COMMENT_BLOCK_REGEX = Regex("""<!--(.*?)-->""", RegexOption.DOT_MATCHES_ALL)
-    private val KV_LINE_REGEX = Regex("""^\s*(\w+)=(.*?)\s*$""", RegexOption.MULTILINE)
+    private val KEY_REGEX = Regex("""\w+""")
+    /** The page is about 1 MB with some 800 receivers. */
+    private const val MAX_PAGE_BYTES = 8 * 1024 * 1024
+    private const val MAX_ENTRIES = 5_000
     private val GPS_REGEX = Regex("""\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)""")
 
     suspend fun fetchPublicReceivers(): List<KiwiSdrPublicEntry> = withContext(Dispatchers.IO) {
@@ -53,23 +55,43 @@ object KiwiSdrPublicListFetcher {
     }
 
     // internal for the parser test (a saved HTML fixture)
+    /**
+     * The receivers on the page, each id once - the picker keys its list by id, and two equal keys
+     * would make it throw. The page comes over plain http, so it may say anything.
+     */
     internal fun parseEntries(html: String): List<KiwiSdrPublicEntry> {
         val blocks = html.split(ENTRY_START_REGEX).drop(1) // part before the first entry is page boilerplate
-        return blocks.mapNotNull { parseEntry(it) }
+        return blocks.asSequence().mapNotNull { parseEntry(it) }.distinctBy { it.id }.take(MAX_ENTRIES).toList()
+    }
+
+    /** The key=value lines of the block's <!-- --> comments. A scan, not a regex: an unterminated
+     *  comment or a long run of blanks made the lazy regexes quadratic. */
+    private fun commentValues(block: String): Map<String, String> = buildMap {
+        var from = 0
+        while (true) {
+            val start = block.indexOf("<!--", from)
+            if (start < 0) break
+            val end = block.indexOf("-->", start + 4)
+            if (end < 0) break
+            for (line in block.substring(start + 4, end).lineSequence()) {
+                val eq = line.indexOf('=')
+                if (eq < 0) continue
+                val key = line.substring(0, eq).trim()
+                if (KEY_REGEX.matches(key)) put(key, line.substring(eq + 1).trim())
+            }
+            from = end + 3
+        }
     }
 
     private fun parseEntry(block: String): KiwiSdrPublicEntry? {
         val hrefMatch = HREF_REGEX.find(block) ?: return null
         val host = hrefMatch.groupValues[1]
-        val port = hrefMatch.groupValues[2].toIntOrNull() ?: PROXY_DEFAULT_PORT
+        val port = hrefMatch.groupValues[2].ifEmpty { null }?.let { it.toIntOrNull() ?: return null } ?: PROXY_DEFAULT_PORT
+        // The page comes over plain http: an entry whose address the app could not connect to is
+        // dropped, not stored to fail at every start of the source.
+        if (!RemoteHost.isValidHost(host) || !RemoteHost.isValidPort(port)) return null
 
-        val kv = buildMap {
-            COMMENT_BLOCK_REGEX.findAll(block).forEach { comment ->
-                KV_LINE_REGEX.findAll(comment.groupValues[1]).forEach { line ->
-                    put(line.groupValues[1], line.groupValues[2])
-                }
-            }
-        }
+        val kv = commentValues(block)
 
         val gpsMatch = kv["gps"]?.let { GPS_REGEX.find(it) }
         var lat = gpsMatch?.groupValues?.get(1)?.toDoubleOrNull()
@@ -115,7 +137,7 @@ object KiwiSdrPublicListFetcher {
         extraHeader?.let { (key, value) -> connection.setRequestProperty(key, value) }
         return try {
             connection.connect()
-            connection.inputStream.bufferedReader().readText()
+            connection.inputStream.readTextLimited(MAX_PAGE_BYTES)
         } finally {
             connection.disconnect()
         }

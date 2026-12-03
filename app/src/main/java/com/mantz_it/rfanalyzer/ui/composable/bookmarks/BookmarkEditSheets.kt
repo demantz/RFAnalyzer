@@ -1,5 +1,6 @@
 package com.mantz_it.rfanalyzer.ui.composable.bookmarks
 
+import com.mantz_it.rfanalyzer.ui.SharedFiles
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.digiext.shown
 import android.content.res.Configuration
@@ -1079,7 +1080,7 @@ fun ScheduleEditor(
         // --- Time inputs ---
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedLongTextField(
-                value = schedule.startTimeUtc.toLong(),
+                value = schedule.startTimeUtc.toLongOrNull()?.coerceIn(0, 2400) ?: 0, // a stored time may be any text
                 onValueChange = {
                     onScheduleChange(schedule.copy(startTimeUtc = it.toString().padStart(4, '0')))
                 },
@@ -1090,7 +1091,7 @@ fun ScheduleEditor(
                 modifier = Modifier.weight(1f),
             )
             OutlinedLongTextField(
-                value = schedule.endTimeUtc.toLong(),
+                value = schedule.endTimeUtc.toLongOrNull()?.coerceIn(0, 2400) ?: 2400,
                 onValueChange = {
                     onScheduleChange(schedule.copy(endTimeUtc = it.toString().padStart(4, '0')))
                 },
@@ -1426,7 +1427,7 @@ fun ExportSheet(
                 }
                 Button(
                     onClick = {
-                        val jsonExportFile = File.createTempFile("${itemTypeNamePlural}_export", ".json", context.cacheDir)
+                        val jsonExportFile = SharedFiles.newFile(context, "${itemTypeNamePlural}_export", ".json")
                         jsonExportFile.writeText(buildExportJson())
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", jsonExportFile)
                         ShareCompat.IntentBuilder(context)

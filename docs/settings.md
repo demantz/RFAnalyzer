@@ -5,7 +5,8 @@ The **Settings** tab lets you customize the app's behavior to your preferences.
 ## Location
 
 Where you listen from. RF Analyzer uses it to preselect the region of the band
-plans when importing default lists and to start the maps on your area.
+plans when importing default lists, to start the maps on your country and for
+distances and nearby stations.
 
 - **Country or region** - Out of the box, the country is taken from what the
   phone already knows, without any permission: the mobile network, the time
@@ -13,9 +14,9 @@ plans when importing default lists and to start the maps on your area.
   "from your mobile network"). Tap to choose a country yourself, only an ITU
   region if you'd rather not tell more, or **Automatic** to go back to the
   phone's guess.
-- **Your position (optional)** - The maps start there instead of on the whole
-  country. Either type a Maidenhead
-  grid locator (e.g. JN49 or JN49eh) - the maps draw its square as your home - or
+- **Your position (optional)** - For distances and nearby stations. Either type a
+  Maidenhead grid locator (e.g. JN49 or JN49eh) - the maps draw its square as your
+  home - or
   choose **This device's location**: RF Analyzer then asks for the approximate
   location permission and takes a location fix now and then while the app is
   open (never in the background).
@@ -23,7 +24,7 @@ plans when importing default lists and to start the maps on your area.
 | | Used for |
 |---|---|
 | Country or region | the region preselected when importing band plans, where the maps start |
-| Position | where the maps start, the locator's square on the maps |
+| Position | distances, nearby stations, the locator's square on the maps |
 
 The location stays on your device. The maps' "my location" button shows where
 the phone is right now, to about 2 km (RF Analyzer only asks for the approximate

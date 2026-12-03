@@ -44,6 +44,16 @@
 // Hands the transfers of the RX callback to AirspyHFDevice (bound at start, released at stop/close).
 static SampleHandoff g_handoff;
 
+// The device's bytes as a Java string: printable ASCII only, anything else as '?'. A device may
+// send any bytes, and invalid modified UTF-8 aborts the process under CheckJNI (debuggable builds).
+static jstring printable_string(JNIEnv* env, char* s) {
+    for (char* p = s; *p; ++p) {
+        auto c = static_cast<unsigned char>(*p);
+        if (c < 0x20 || c > 0x7E) *p = '?';
+    }
+    return env->NewStringUTF(s);
+}
+
 // ============================================================
 // JNI: Cache JavaVM
 // ============================================================
@@ -135,13 +145,16 @@ Java_com_mantz_1it_libairspyhf_AirspyHFDevice_nativeVersionStringRead(
         return nullptr;
     }
 
-    char version[128];
+    // libairspyhf copies length - 1 bytes out of its own MAX_VERSION_STRING_SIZE buffer: a larger
+    // length reads past it.
+    char version[MAX_VERSION_STRING_SIZE] = {};
     int result = airspyhf_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version));
     if (result != AIRSPYHF_SUCCESS) {
         LOGE("Failed to read version string, error: %d", result);
         return nullptr;
     }
-    return env->NewStringUTF(version);
+    version[sizeof(version) - 1] = 0;
+    return printable_string(env, version);
 }
 
 

@@ -115,6 +115,10 @@ Java_com_mantz_1it_nativedsp_NativeIQMixerFloat_nativeMix(
         return 0;
     }
     (*env)->GetByteArrayRegion(env, packet, offset, length, bufPacket);
+    if ((*env)->ExceptionCheck(env)) { // offset/length outside the array: the Java caller gets the exception
+        free(bufPacket); free(bufOutRe); free(bufOutIm);
+        return 0;
+    }
 
     const float *cosTable = inst->cosTable;
     const float *sinTable = inst->sinTable;

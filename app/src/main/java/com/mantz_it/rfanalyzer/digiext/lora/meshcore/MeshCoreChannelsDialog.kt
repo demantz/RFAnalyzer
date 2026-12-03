@@ -85,6 +85,7 @@ fun MeshCoreChannelsDialog(
             ?.getItemAt(0)?.coerceToText(context)?.toString() ?: return
         // Accept line-, comma- or semicolon-separated names, with or without a leading '#'.
         val merged = (customChannels + parsePastedChannelNames(clipText)).distinctBy { it.lowercase() }
+            .take(maxOf(customChannels.size, MeshCoreChannelRegistry.MAX_CUSTOM_CHANNELS))
         if (merged.size != customChannels.size) {
             onChannelsChanged(merged)
             error = null

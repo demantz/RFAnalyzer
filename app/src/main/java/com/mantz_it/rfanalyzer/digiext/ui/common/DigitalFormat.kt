@@ -2,7 +2,6 @@ package com.mantz_it.rfanalyzer.digiext.ui.common
 
 import androidx.compose.runtime.staticCompositionLocalOf
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -29,8 +28,10 @@ private val DAY_MONTH_HM: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM
 private val FULL: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss.SSS")
 private val FULL_SECONDS: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss")
 
+// Not LocalDate.ofInstant(): API 34 (Android 12/13 only with a current ART module) - it crashed
+// the Digital tab on Android 9-11.
 private fun isToday(timestampMs: Long, nowMs: Long): Boolean =
-    Instant.ofEpochMilli(timestampMs).atZone(localZone).toLocalDate() == LocalDate.ofInstant(Instant.ofEpochMilli(nowMs), localZone)
+    Instant.ofEpochMilli(timestampMs).atZone(localZone).toLocalDate() == Instant.ofEpochMilli(nowMs).atZone(localZone).toLocalDate()
 
 private fun DateTimeFormatter.of(timestampMs: Long): String = format(Instant.ofEpochMilli(timestampMs).atZone(localZone))
 

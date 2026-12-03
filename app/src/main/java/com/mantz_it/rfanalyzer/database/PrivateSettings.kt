@@ -30,6 +30,7 @@ object PrivateSettings {
         "locationArea", "locationPositionModeEnum", "locationPositionMode", "locationLocator", "locationDeviceFix",
         "kiwiSdrPassword",
         "kiwiSdrDialog.mapCameraLatitude", "kiwiSdrDialog.mapCameraLongitude", "kiwiSdrDialog.mapCameraZoom",
+        "digitalStationListApplied",
     )
 }
 

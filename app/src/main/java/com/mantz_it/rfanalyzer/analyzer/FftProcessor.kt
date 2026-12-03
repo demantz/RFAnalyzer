@@ -158,6 +158,11 @@ class FftProcessor(
         super.start()
     }
 
+    /** Frees the native state of a processor whose thread never started (run() frees it when it ends). */
+    fun releaseUnstarted() {
+        if (state == State.NEW) nativeDsp.release()
+    }
+
     /**
      * Will set the stopRequested flag so that the processing loop will terminate
      */
@@ -339,6 +344,7 @@ class FftProcessor(
 
                 // update waterfallBuffer if fftSize changed
                 if (fftProcessorData.waterfallBuffer == null || fftProcessorData.waterfallBuffer!![0].size != magBytes.size) {
+                    fftProcessorData.waterfallBuffer = null // the old one is garbage before the new one is allocated (52 MB at 131072)
                     fftProcessorData.waterfallBuffer =
                         Array(waterfallBufferSize) { ByteArray(magBytes.size) }
                     fftProcessorData.waterfallBufferDirtyMap =

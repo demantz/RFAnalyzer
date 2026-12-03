@@ -51,6 +51,14 @@ class SntpClientTest {
     }
 
     @Test
+    fun anOffsetBeyondADayIsRejected() {
+        val t1 = 1_794_532_908_000L
+        val ahead = t1 + SntpClient.MAX_OFFSET_MS + 1_000
+        assertThrows(IOException::class.java) { SntpClient.evaluate(response(ahead, ahead), t1, t1, "decades ahead") }
+        assertEquals(3_600_000L, SntpClient.evaluate(response(t1 + 3_600_000, t1 + 3_600_000), t1, t1, "an hour").offsetMs)
+    }
+
+    @Test
     fun unsynchronisedOrInvalidAnswersAreRejected() {
         assertThrows(IOException::class.java) { SntpClient.evaluate(response(1, 1, stratum = 0), 0, 0, "kiss-o'-death") }
         assertThrows(IOException::class.java) { SntpClient.evaluate(response(1, 1, leap = 3), 0, 0, "alarm") }

@@ -82,6 +82,9 @@ class Ft8Unpacker {
         private const val FIRST_MULTIPLIER = 8001
 
         /** The [bits]-bit hash of [call] (up to 11 characters of [CALL_CHARS]). */
+        /** Callsigns kept for 22-bit hashes - far more than a band holds in a day. */
+        private const val MAX_HASHED_CALLS = 50_000
+
         fun hash(call: String, bits: Int): Int {
             var n = 0L
             for (i in 0 until HASH_CALL_LENGTH) n = 38 * n + CALL_CHARS.indexOf(call.getOrElse(i) { ' ' }).coerceAtLeast(0)
@@ -91,7 +94,11 @@ class Ft8Unpacker {
 
     private val calls10 = HashMap<Int, String>()
     private val calls12 = HashMap<Int, String>()
-    private val calls22 = HashMap<Int, String>()
+    // 2^22 slots, filled by every new callsign for the life of the process: the ones heard longest
+    // ago make room (10- and 12-bit tables are bounded by their width).
+    private val calls22 = object : LinkedHashMap<Int, String>(1024, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?) = size > MAX_HASHED_CALLS
+    }
 
     /** Makes [call] resolvable from its hashes. */
     fun remember(call: String) {

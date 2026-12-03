@@ -1,7 +1,10 @@
 package com.mantz_it.rfanalyzer.database
 
+import android.content.Context
 import android.util.Log
 import com.mantz_it.rfanalyzer.network.KiwiSdrPublicEntry
+import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
 import com.mantz_it.rfanalyzer.network.KiwiSdrPublicListFetcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -15,8 +18,8 @@ import javax.inject.Singleton
  *
  * Module:      KiwiSdrPublicListRepository.kt
  * Description: Cache-aware access to the public KiwiSDR receiver directory. The parsed list is kept
- *              as JSON in AppStateRepository's settings and re-fetched from the network once it is
- *              older than [CACHE_TTL_MS].
+ *              as JSON in a file in the app's cache directory (not in the backup, not rewritten with
+ *              every setting) and re-fetched from the network once it is older than [CACHE_TTL_MS].
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -24,12 +27,16 @@ import javax.inject.Singleton
  */
 @Singleton
 class KiwiSdrPublicListRepository @Inject constructor(
-    private val appStateRepository: AppStateRepository
+    @ApplicationContext private val context: Context,
+    private val appStateRepository: AppStateRepository,
 ) {
     companion object {
         private const val TAG = "KiwiSdrPublicListRepository"
         private const val CACHE_TTL_MS = 60 * 60 * 1000L // 1 hour
+        private const val CACHE_FILE = "kiwisdr_public_list.json"
     }
+
+    private val cacheFile get() = File(context.cacheDir, CACHE_FILE)
 
     private val entrySerializer = ListSerializer(KiwiSdrPublicEntry.serializer())
 
@@ -40,8 +47,9 @@ class KiwiSdrPublicListRepository @Inject constructor(
      * doesn't blank an already-populated dialog.
      */
     suspend fun getList(forceRefresh: Boolean = false): Result<List<KiwiSdrPublicEntry>> = withContext(Dispatchers.IO) {
-        val cachedJson = appStateRepository.kiwiSdrPublicListCacheJson.value
-        val cacheAgeMs = System.currentTimeMillis() - appStateRepository.kiwiSdrPublicListCacheTimestamp.value
+        dropSettingsCache()
+        val cachedJson = runCatching { cacheFile.takeIf { it.exists() }?.readText() }.getOrNull().orEmpty()
+        val cacheAgeMs = System.currentTimeMillis() - cacheFile.lastModified()
         val cacheIsFresh = cachedJson.isNotEmpty() && cacheAgeMs < CACHE_TTL_MS
 
         if (!forceRefresh && cacheIsFresh) {
@@ -61,7 +69,16 @@ class KiwiSdrPublicListRepository @Inject constructor(
         if (cachedJson.isEmpty()) null else runCatching { Json.decodeFromString(entrySerializer, cachedJson) }.getOrNull()
 
     private fun storeCache(entries: List<KiwiSdrPublicEntry>) {
-        appStateRepository.kiwiSdrPublicListCacheJson.set(Json.encodeToString(entrySerializer, entries))
-        appStateRepository.kiwiSdrPublicListCacheTimestamp.set(System.currentTimeMillis())
+        runCatching { cacheFile.writeText(Json.encodeToString(entrySerializer, entries)) }
+            .onFailure { Log.w(TAG, "storeCache: could not write the cache", it) }
+    }
+
+    /** Empties the copy earlier versions kept in the (backed-up) settings. */
+    private suspend fun dropSettingsCache() {
+        appStateRepository.kiwiSdrPublicListCacheJson.awaitInitialized()
+        if (appStateRepository.kiwiSdrPublicListCacheJson.value.isNotEmpty()) {
+            appStateRepository.kiwiSdrPublicListCacheJson.set("")
+            appStateRepository.kiwiSdrPublicListCacheTimestamp.set(0L)
+        }
     }
 }

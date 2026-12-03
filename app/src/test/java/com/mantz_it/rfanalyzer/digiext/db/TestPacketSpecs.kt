@@ -10,6 +10,7 @@ import com.mantz_it.rfanalyzer.digiext.toExportJson
 import com.mantz_it.rfanalyzer_ipc.Ax25Variant
 import com.mantz_it.rfanalyzer_ipc.digiext.AdsbPacket
 import com.mantz_it.rfanalyzer_ipc.digiext.AircraftIdPayload
+import com.mantz_it.rfanalyzer_ipc.digiext.AirborneVelocityPayload
 import com.mantz_it.rfanalyzer_ipc.digiext.Ax25Packet
 import com.mantz_it.rfanalyzer_ipc.digiext.Ax25Phy
 import com.mantz_it.rfanalyzer_ipc.digiext.Bytes
@@ -115,6 +116,100 @@ class TestPacketSpecs {
             """{"baudRate":50.0,"frequencyShift":450.0,"reversed":true}""",
             RttySpec.toRow(RttySpec.packet(0, 0, null, K2kPhy(50f, 450f, reversed = true), K2kText("x"))).phyJson,
         )
+    }
+
+    /** APRS raw GPS ('$') info - plain, wrapped in third-party traffic, and over LoRa - is stored and
+     *  read back; its sentence type once collided with the JSON class discriminator "type". */
+    @Test
+    fun aprsRawGpsInfoIsStored() {
+        fun aprs(info: String) = Ax25Packet(
+            timestampMs = 3_000, frequencyHz = 144_800_000, phy = Ax25Phy(Ax25Variant.VHF_1200),
+            raw = Bytes(address("APRS", 0, false) + address("DF4IAE", 9, true) + byteArrayOf(0x03, 0xF0.toByte()) + info.toByteArray(Charsets.ISO_8859_1)),
+        )
+        val loraAprs = LoraPacket(
+            timestampMs = 2_000, frequencyHz = 433_775_000, phy = LoraPhy(12, 1, 125_000, hasCrc = true, crcValid = true),
+            raw = Bytes(byteArrayOf(0x3C, 0xFF.toByte(), 0x01) + "DF4IAE-9>APRS:\$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A".toByteArray()),
+        )
+        for (sample in listOf(aprs("\$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A"), aprs("}A>B:\$"), aprs("\$"), loraAprs)) {
+            val stored = interpret(sample, sample.frequencyHz)
+            val row = stored.row()
+            assertEquals(stored.packet.copy(rowId = 1), specOf(sample.mode).fromRow(row.copy(id = 1)))
+        }
+        assertTrue(interpret(aprs("\$GPRMC,123519,A,4807.038,N"), 0).row().payloadJson.contains("\"sentence\":\"GPRMC\""))
+    }
+
+    /** A MeshCom frame around [text]: header, payload, checksum and trailer as the parser expects them. */
+    private fun meshCom(text: String): ByteArray {
+        val g = text.toByteArray()
+        val head = byteArrayOf(g[0], 0x78, 0x56, 0x34, 0x12, 0x14) + g.copyOfRange(1, g.size) + byteArrayOf(0, 43, 0x88.toByte())
+        val sum = head.sumOf { it.toInt() and 0xFF }
+        return head + byteArrayOf((sum shr 8).toByte(), sum.toByte(), 40, (0x80 or 43).toByte(), 'a'.code.toByte(), 0x7E)
+    }
+
+    /**
+     * NaN and infinite values - measured by the extension, decoded by it, or parsed from the radio -
+     * are stored and read back as they are, and exported as null. Strict JSON once refused the whole
+     * packet.
+     */
+    @Test
+    fun nonFiniteFloatsAreStoredAndExportedAsNull() {
+        val lora = LoraPhy(8, 1, 62_500, hasCrc = true, crcValid = true, syncWord = 0x2B)
+        val samples = listOf(
+            R09Packet(timestampMs = 1, frequencyHz = 170_200_000, raw = Bytes(ByteArray(0)), phy = R09Phy(snrDb = Float.POSITIVE_INFINITY)),
+            Ft8Packet(timestampMs = 1, frequencyHz = 14_075_000, raw = Bytes(ByteArray(12)), phy = Ft8Phy(snr = Float.NaN)),
+            LoraPacket(timestampMs = 1, frequencyHz = 869_525_000, raw = Bytes(ByteArray(0)), phy = lora.copy(hasCrc = false, snrDb = Float.NEGATIVE_INFINITY)),
+            LoraPacket(timestampMs = 1, frequencyHz = 433_175_000, raw = Bytes(meshCom("!DL1ABC-1>*!4916.00N/00836.17E-/T=NaN")), phy = lora),
+            AdsbPacket(timestampMs = 1, frequencyHz = 1_090_000_000, raw = Bytes(byteArrayOf(0x8D.toByte(), 0x3C, 0x64, 0x44) + ByteArray(10)), payload = AirborneVelocityPayload(1, 400, Double.NaN, 0, "BARO")),
+            RdsPacket(timestampMs = 1, frequencyHz = 99_900_000, raw = Bytes(byteArrayOf(0xD3.toByte(), 0xA1.toByte(), 0, 0, 0, 0, 0, 0)), events = listOf(RdsEvent.AlternativeFrequencies(listOf(Double.NaN, 99.9), true))),
+        )
+        val objects = ObjectStores(com.mantz_it.rfanalyzer.digiext.OBJECT_FAMILIES, load = { _, _ -> null })
+        for (sample in samples) {
+            val interpreted = interpret(sample, sample.frequencyHz)
+            val row = interpreted.row()
+            assertEquals(sample.toString(), interpreted.packet.copy(rowId = 3), specOf(sample.mode).fromRow(row.copy(id = 3)))
+            val export = interpreted.packet.toExportJson()
+            assertTrue(export, Regex("""[:\[,]\s*null""").containsMatchIn(export))
+            assertTrue(export, !NON_FINITE_NUMBER.containsMatchIn(export))
+            kotlinx.coroutines.runBlocking { interpreted.fold(objects) }
+        }
+        // Tracked objects whose state holds such a value: written, read back, exported.
+        val entities = objects.all.flatMap { it.dirtyEntities() }
+        assertTrue(entities.isNotEmpty())
+        entities.forEach { assertObjectRoundTrips(it, familyOf(it.kind)) }
+        val k2k = RttySpec.packet(0, 14_080_000, null, K2kPhy(Float.NaN, 170f), K2kText("CQ"))
+        assertEquals(k2k.copy(rowId = 5), RttySpec.fromRow(RttySpec.toRow(k2k).copy(id = 5)))
+    }
+
+    private fun <S : Any> assertObjectRoundTrips(entity: TrackedObjectEntity, family: ObjectFamily<S>) {
+        val obj = entity.toTrackedObject(family)
+        assertEquals(entity, obj.toEntity(family))
+        val export = obj.toExportJson(family)
+        assertTrue(export, !NON_FINITE_NUMBER.containsMatchIn(export))
+    }
+
+    /** A NaN or infinity as a JSON value, not inside a string. */
+    private val NON_FINITE_NUMBER = Regex("""[:\[,]\s*-?(NaN|Infinity)""")
+
+    /** A frame of deeply nested third-party traffic is parsed, stored, read back and exported on a
+     *  thread with a binder thread's stack; it once overflowed in every one of those steps. */
+    @Test
+    fun deepThirdPartyNestingIsStoredOnASmallStack() {
+        val info = "}" + "A>B:}".repeat(6400) + ">x"
+        val packet = Ax25Packet(
+            timestampMs = 3_000, frequencyHz = 144_800_000, phy = Ax25Phy(Ax25Variant.VHF_1200),
+            raw = Bytes(address("APRS", 0, false) + address("DF4IAE", 9, true) + byteArrayOf(0x03, 0xF0.toByte()) + info.toByteArray()),
+        )
+        var error: Throwable? = null
+        val thread = Thread(null, {
+            try {
+                val interpreted = interpret(packet, packet.frequencyHz)
+                val row = interpreted.row()
+                assertEquals(interpreted.packet.copy(rowId = 9), specOf(DigitalMode.AX25).fromRow(row.copy(id = 9)))
+                interpreted.packet.toExportJson()
+            } catch (t: Throwable) { error = t }
+        }, "binder", 1L shl 20)
+        thread.start(); thread.join()
+        assertNull(error)
     }
 
     /** An R09 row without a phy reads as the phy's defaults (2400 bit/s, nothing measured). */

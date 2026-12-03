@@ -35,6 +35,7 @@ import com.mantz_it.rfanalyzer_ipc.digiext.K2kSymbol
 import com.mantz_it.rfanalyzer_ipc.digiext.StreamElement
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -137,7 +138,17 @@ class DigitalExtensionRepository @Inject constructor(
             val decoder = TrackedObjectListDecoder(family)
             db.invalidationTracker.createFlow(TRACKED_OBJECTS_TABLE).conflate().collect {
                 val startNs = System.nanoTime()
-                emit(decoder.decode(trackedObjectDao.query(sql.toSql())))
+                // A read that fails (a row the cursor cannot hold) keeps the last list: these
+                // flows are collected by the UI, where a throw would end the app.
+                val rows = try {
+                    trackedObjectDao.query(sql.toSql())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Could not read the ${family.kind} objects", e)
+                    null
+                }
+                if (rows != null) emit(decoder.decode(rows))
                 delay((System.nanoTime() - startNs) / 1_000_000 * OBJECT_LIST_REST_FACTOR)
             }
         }.flowOn(Dispatchers.Default)
@@ -311,9 +322,13 @@ class DigitalExtensionRepository @Inject constructor(
      *  on the writer coroutine. */
     fun onPacket(packet: DigitalPacket) {
         incrementPacketCount(packet.mode) // every genuine decode, discarded noise included
+        // An Error thrown here would end the process: a binder thread lets only exceptions pass.
         val interpreted = try {
             interpret(packet, packets.frequencyOrChannel(packet.frequencyHz))
         } catch (e: Exception) {
+            Log.e(TAG, "Could not interpret a ${packet.mode} packet", e)
+            return
+        } catch (e: StackOverflowError) {
             Log.e(TAG, "Could not interpret a ${packet.mode} packet", e)
             return
         }

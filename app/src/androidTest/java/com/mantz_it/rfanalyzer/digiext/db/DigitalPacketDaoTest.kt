@@ -325,4 +325,25 @@ class DigitalPacketDaoTest {
         assertEquals(listOf(3L), ids("E[89A-F]*")) // 14B
         assertEquals(listOf(4L), ids("4[0-7]*"))   // 4A
     }
+
+    /**
+     * Text with an unpaired surrogate. SQLite converts what it is given to UTF-8 without checking
+     * surrogates, so stored as it is the row comes back altered (logged: the platform's behaviour);
+     * a row from [PacketSpec.toRow] holds none and reads back intact.
+     */
+    @Test
+    fun aRowFromToRowWithALoneSurrogateReadsBack() = runBlocking {
+        val rawJson = "{\"text\":\"CQ \uD83D\"}"
+        dao.insertAll(listOf(packet(rowId = 1, timestamp = 1_000, payload = rawJson)))
+        val readRaw = dao.query(PacketQuery(DigitalMode.POCSAG).toSql()).single().payloadJson
+        android.util.Log.i("DigitalPacketDaoTest", "Lone surrogate stored as is reads back ${if (readRaw == rawJson) "unchanged" else "altered: " + readRaw.map { "%04X".format(it.code) }}")
+
+        val transmission = com.mantz_it.rfanalyzer.digiext.k2k.RttySpec.packet(
+            2_000, 14_080_000, null, com.mantz_it.rfanalyzer.digiext.k2k.K2kPhy(45.45f, 170f),
+            com.mantz_it.rfanalyzer.digiext.k2k.K2kText("CQ \uD83D", fromCallsign = "DF4IAE"),
+        )
+        dao.insertAll(listOf(com.mantz_it.rfanalyzer.digiext.k2k.RttySpec.toRow(transmission)))
+        val stored = dao.query(PacketQuery(DigitalMode.RTTY).toSql()).single()
+        assertEquals("CQ \uFFFD", com.mantz_it.rfanalyzer.digiext.k2k.RttySpec.fromRow(stored).data.text)
+    }
 }

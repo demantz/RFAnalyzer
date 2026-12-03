@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import com.mantz_it.rfanalyzer.R
 import com.mantz_it.libhydrasdr.HydraSdrDeviceInfo
 import com.mantz_it.rfanalyzer.ui.composable.OutlinedBox
+import com.mantz_it.rfanalyzer.source.FileIQSource
 import com.mantz_it.rfanalyzer.source.AirspyGainPreset
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -857,6 +858,10 @@ fun SourceTabComposable(
                     onValueChange = sourceTabActions.onKiwiSdrPasswordChanged,
                     label = { Text("Password (optional)") },
                     visualTransformation = PasswordVisualTransformation(),
+                    // A password field to the keyboard: no suggestions, nothing learned from it,
+                    // and recognized by password managers.
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (!kiwiSdrUseTls) {
@@ -939,6 +944,8 @@ fun SourceTabComposable(
                     label = "Sample Rate",
                     unit = "Sps",
                     digitCount = 9,
+                    minFrequency = 1,
+                    maxFrequency = FileIQSource.MAX_SAMPLE_RATE,
                     currentFrequency = sampleRate,
                     onFrequencyChanged = sourceTabActions.onSampleRateChanged,
                     enabled = !analyzerRunning,

@@ -5,6 +5,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -81,7 +82,9 @@ import com.mantz_it.rfanalyzer.ui.screens.TutorialScreen
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import javax.inject.Inject
 import kotlinx.coroutines.delay
@@ -122,6 +125,10 @@ class MainActivity: ComponentActivity() {
     private val mainViewModel: MainViewModel by viewModels()
     private var analyzerService: AnalyzerService? = null
     private var isBound = false
+    // The dialog UiAction.ShowDialog showed last; a new one replaces it. UI actions also arrive
+    // while the activity is in the background, and every dialog is a window: stacked up, they
+    // reach the per-process window limit some devices enforce (Samsung, in WindowManagerGlobal.addView).
+    private var shownDialog: AlertDialog? = null
     private lateinit var analyzerSurface: AnalyzerSurface
     // Registered with the activity (before it starts): a launcher registered later - from the
     // export snackbar's button - throws.
@@ -158,6 +165,12 @@ class MainActivity: ComponentActivity() {
 
         // SourceType name of the SDR whose plug-in opened the app (UsbAttachActivity)
         const val EXTRA_USB_SDR_ATTACHED = "com.mantz_it.rfanalyzer.extra.USB_SDR_ATTACHED"
+        // ... honoured only with this process's token: this activity is exported, any app can send
+        // it the extra above, but none can know a random value of this process.
+        const val EXTRA_USB_ATTACH_TOKEN = "com.mantz_it.rfanalyzer.extra.USB_ATTACH_TOKEN"
+        internal val usbAttachToken: String = java.util.UUID.randomUUID().toString()
+        // saved state: the plug-in start not yet handed to the service when the activity was recreated
+        private const val STATE_USB_SDR_ATTACH_PENDING = "usbSdrAttachPending"
 
         // Read by UsbAttachActivity: whether the app's UI exists / is in front
         @Volatile
@@ -178,12 +191,15 @@ class MainActivity: ComponentActivity() {
             val localBinder = binder as AnalyzerService.LocalBinder
             analyzerService = localBinder.getService()
             isBound = true
-            usbSdrAttachedAtLaunch?.let { sourceType ->
-                usbSdrAttachedAtLaunch = null
+            if (usbSdrAttachedAtLaunch != null) {
                 lifecycleScope.launch {
                     // a source type set before the settings are loaded would be overwritten
                     appStateRepository.sourceType.awaitInitialized()
                     appStateRepository.startAnalyzerOnUsbAttach.awaitInitialized()
+                    // Taken only now: a recreation while the settings load (their screen
+                    // orientation, a rotation) carries it over in onSaveInstanceState.
+                    val sourceType = usbSdrAttachedAtLaunch ?: return@launch
+                    usbSdrAttachedAtLaunch = null
                     analyzerService?.onUsbSdrAttached(sourceType)
                 }
             }
@@ -219,8 +235,10 @@ class MainActivity: ComponentActivity() {
     // rest of the time): the Digital tab's notices follow at once.
     private val digitalExtensionPackageReceiver = object: BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.data?.schemeSpecificPart == DigitalExtensionApps.EXTENSION_PACKAGE)
+            if (intent?.data?.schemeSpecificPart == DigitalExtensionApps.EXTENSION_PACKAGE) {
+                Log.d(TAG, "digitalExtensionPackageReceiver: ${intent.action}")
                 mainViewModel.recheckDigitalExtension()
+            }
         }
     }
 
@@ -249,7 +267,20 @@ class MainActivity: ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         isCreated = true
-        usbSdrAttachedAtLaunch = intent.getStringExtra(EXTRA_USB_SDR_ATTACHED)?.let { name -> SourceType.entries.firstOrNull { it.name == name } }
+        // Extras from another app can hold a class this app doesn't know: on Android 12 reading
+        // any extra then throws (BadParcelableException).
+        // Not again after a configuration change, which recreates the activity with the same intent:
+        // a rotation after Stop would start the analyzer again. A start not yet handed to the
+        // service comes from the saved state instead.
+        usbSdrAttachedAtLaunch = if (savedInstanceState != null) {
+            savedInstanceState.getString(STATE_USB_SDR_ATTACH_PENDING)?.let { name -> UsbSdrType.entries.map { it.sourceType }.firstOrNull { it.name == name } }
+        } else runCatching {
+            intent.getStringExtra(EXTRA_USB_SDR_ATTACHED)?.takeIf {
+                (intent.getStringExtra(EXTRA_USB_ATTACH_TOKEN) == usbAttachToken).also { valid ->
+                    if (!valid) Log.w(TAG, "onCreate: ignoring $EXTRA_USB_SDR_ATTACHED without a valid token")
+                }
+            }
+        }.getOrNull()?.let { name -> UsbSdrType.entries.map { it.sourceType }.firstOrNull { it.name == name } }
         Log.d(TAG, "onCreate: Activity created.")
 
         // Get version name:
@@ -360,6 +391,15 @@ class MainActivity: ComponentActivity() {
             analyzerSurfaceActions = mainViewModel.analyzerSurfaceActions
         )
 
+        // The NavHost's start destination reads these two settings once, and Compose doesn't
+        // observe them: read too early, an update from 2.2.1 showed the welcome instead of What's
+        // New. They load on Dispatchers.IO within milliseconds; the timeout only guards a failed load.
+        runBlocking {
+            withTimeoutOrNull(2000) {
+                appStateRepository.welcomeScreenFinished.awaitInitialized()
+                appStateRepository.lastSeenWhatsNewVersion.awaitInitialized()
+            }
+        }
 
         // Setup the composable UI with NavController
         val showDonationDialog = mutableStateOf(false)
@@ -449,9 +489,9 @@ class MainActivity: ComponentActivity() {
                                                 (if (BuildConfig.IS_FOSS) "" else
                                                     "\n\nThe TRIAL VERSION allows you to test compatibility with your hardware and lets you try all features.")),
                                             TutorialScreenCard("How To Start",
-                                                description = "This tutorial is also available on YouTube. \n\nThe 6-minute video guides you through the first steps with RF Analyzer. \n\nOr simply tap 'Next' to continue with the in-app tutorial.",
+                                                description = "This tutorial is also available on YouTube. \n\nThe 10-minute video guides you through the first steps with RF Analyzer. \n\nOr simply tap 'Next' to continue with the in-app tutorial.",
                                                 image = R.drawable.youtube_quick_start_tutorial,
-                                                imageLink = "https://www.youtube.com/watch?v=sui54fqbImw"),
+                                                imageLink = "https://www.youtube.com/watch?v=Wa7WnWIl0Ss"),
                                             TutorialScreenCard("Connect SDR","Plug your SDR dongle into the USB-OTG adapter and the USB-OTG adapter into your Android device.\n\nThe USB-OTG adapter sometimes comes with your phone or can be bought at very low cost. \nInstead of a USB-OTG adapter it is also possible to use a USB hub or docking station with USB-C connector.", image = R.drawable.tutorial_connect_sdr),
                                             TutorialScreenCard("Select Source Type", "When you start the app, first select your SDR type in the Signal Source dropdown menu. \n\nThen press the PLAY button on the right.\n\nAndroid will ask for USB permission the first time - grant it, and the FFT plot should start displaying live spectrum data.", image = R.drawable.tutorial_select_source),
                                             TutorialScreenCard("Explore the Spectrum","Explore the spectrum with scroll and zoom gestures. \n\nSwipe left or right inside the FFT or waterfall plot to browse the spectrum. The tuner automatically follows as you scroll.\n\nTo adjust how signals appear vertically, interact with the left axis of the FFT plot. Swipe up/down to shift the visible range or use pinch-to-zoom to adjust the scaling.", image = R.drawable.tutorial_explore),
@@ -623,17 +663,20 @@ class MainActivity: ComponentActivity() {
                     }
                     is UiAction.OnStopClicked  -> onStopClickedAction()
                     is UiAction.OnAutoscaleClicked -> analyzerSurface.autoscale()
-                    is UiAction.ShowDialog -> AlertDialog.Builder(this@MainActivity)
-                        .setTitle(action.title)
-                        .setMessage(action.msg)
-                        .setPositiveButton(action.positiveButton) { _, _ ->
-                            action.action?.let { it() }
-                        }
-                        .setNegativeButton(action.negativeButton) { dialog, _ ->
-                            action.negativeAction?.let { it() }
-                            dialog.dismiss()
-                        }
-                        .show()
+                    is UiAction.ShowDialog -> {
+                        shownDialog?.dismiss()
+                        shownDialog = AlertDialog.Builder(this@MainActivity)
+                            .setTitle(action.title)
+                            .setMessage(action.msg)
+                            .setPositiveButton(action.positiveButton) { _, _ ->
+                                action.action?.let { it() }
+                            }
+                            .setNegativeButton(action.negativeButton) { dialog, _ ->
+                                action.negativeAction?.let { it() }
+                                dialog.dismiss()
+                            }
+                            .show()
+                    }
                     is UiAction.ShowDonationDialog -> showDonationDialog.value = true
                     is UiAction.OnShowLogFileClicked -> {
                         Log.i(TAG,"opening LogFileScreen")
@@ -647,7 +690,18 @@ class MainActivity: ComponentActivity() {
                         File(filesDir, LogcatLogger.logfileName).delete()
                     }
                     is UiAction.OnSaveLogToFileClicked -> saveFileToUserDirectory(action.destUri, File(filesDir, LogcatLogger.logfileName))
-                    is UiAction.OnShareLogFileClicked -> shareFile(File(filesDir, LogcatLogger.logfileName), "text/plain", "Share log file via")
+                    is UiAction.OnShareLogFileClicked -> {
+                        // shared as a copy: the provider exposes cache/shared/, not files/ (up to 100 MB: off the main thread)
+                        mainViewModel.showLoadingIndicator(true)
+                        try {
+                            val copy = withContext(Dispatchers.IO) { SharedFiles.copyOf(this@MainActivity, File(filesDir, LogcatLogger.logfileName)) }
+                            shareFile(copy, "text/plain", "Share log file via")
+                        } catch (e: java.io.IOException) {
+                            Toast.makeText(this@MainActivity, "No log file to share", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            mainViewModel.showLoadingIndicator(false)
+                        }
+                    }
                     is UiAction.OnStartRecordingClicked -> if(isBound) analyzerService?.startRecording()
                     is UiAction.OnStopRecordingClicked -> if(isBound) analyzerService?.stopRecording()
                     is UiAction.OnStartBasebandRecordingClicked -> if(isBound) analyzerService?.startBasebandRecording()
@@ -665,7 +719,7 @@ class MainActivity: ComponentActivity() {
                     is UiAction.WriteInternalFileToFile -> saveFileToUserDirectory(action.destUri, File(action.filename))
                     is UiAction.OnShareRecordingClicked -> shareFile(File(action.filename), "application/octet-stream", "Share recording via")
                     is UiAction.OnShareJsonExportClicked -> {
-                        val file = File.createTempFile(action.filenamePrefix, ".json", cacheDir)
+                        val file = SharedFiles.newFile(this@MainActivity, action.filenamePrefix, ".json")
                         file.writeText(action.json)
                         shareFile(file, "application/json", "Share data via")
                     }
@@ -673,7 +727,7 @@ class MainActivity: ComponentActivity() {
                         mainViewModel.showLoadingIndicator(true)
                         try {
                             val file = withContext(Dispatchers.IO) {
-                                File.createTempFile(action.filenamePrefix, ".json", cacheDir).also { file ->
+                                SharedFiles.newFile(this@MainActivity, action.filenamePrefix, ".json").also { file ->
                                     file.bufferedWriter().use { action.write(it) }
                                 }
                             }
@@ -762,24 +816,26 @@ class MainActivity: ComponentActivity() {
     private fun handleIncomingFile(intent: Intent) {
         val uri = intent.data
         Log.d(TAG, "handleIncomingFile: Intent.data=$uri")
-        if (uri != null) {
-            if (appStateRepository.analyzerRunning.value) {
-                lifecycleScope.launch {
-                    Log.d(TAG, "handleIncomingFile: Analyzer is running. Show dialog to the user after 1 second delay")
-                    delay(1000)
-                    mainViewModel.showSnackbar(SnackbarEvent(
-                        message = "Load incoming file into File Source? (Analyzer will stop!)",
-                        buttonText = "Load File",
-                        callback = {
-                            onStopClickedAction()
-                            setFileSourceFromContentUri(uri)
-                            mainViewModel.showSnackbar(SnackbarEvent("File loaded. Press PLAY to start Analyzer!"))
-                        }
-                    ))
-                }
-            } else
-                setFileSourceFromContentUri(uri)
-        }
+        // A file shared by a file manager or browser: a content URI. Other schemes (file: into this
+        // app's own files, opaque ones without a path) come only from an app sending this exported
+        // activity an explicit intent.
+        if (intent.action != Intent.ACTION_VIEW || uri?.scheme != ContentResolver.SCHEME_CONTENT) return
+        if (appStateRepository.analyzerRunning.value) {
+            lifecycleScope.launch {
+                Log.d(TAG, "handleIncomingFile: Analyzer is running. Show dialog to the user after 1 second delay")
+                delay(1000)
+                mainViewModel.showSnackbar(SnackbarEvent(
+                    message = "Load incoming file into File Source? (Analyzer will stop!)",
+                    buttonText = "Load File",
+                    callback = {
+                        onStopClickedAction()
+                        setFileSourceFromContentUri(uri)
+                        mainViewModel.showSnackbar(SnackbarEvent("File loaded. Press PLAY to start Analyzer!"))
+                    }
+                ))
+            }
+        } else
+            setFileSourceFromContentUri(uri)
     }
 
     override fun onResume() {
@@ -804,13 +860,14 @@ class MainActivity: ComponentActivity() {
         val filter = IntentFilter()
         filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
         filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-        registerReceiver(usbBroadcastReceiver, filter)
-        registerReceiver(digitalExtensionPackageReceiver, IntentFilter().apply {
+        // Not exported: only the system sends these, and other apps have no business here.
+        ContextCompat.registerReceiver(this, usbBroadcastReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, digitalExtensionPackageReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REPLACED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
             addDataScheme("package")
-        })
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
         lifecycleScope.launch { detectSdrsAttachedWhileStopped() }
     }
 
@@ -827,9 +884,16 @@ class MainActivity: ComponentActivity() {
         unregisterReceiver(digitalExtensionPackageReceiver)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        usbSdrAttachedAtLaunch?.let { outState.putString(STATE_USB_SDR_ATTACH_PENDING, it.name) }
+    }
+
     override fun onDestroy() {
         Log.d(TAG, "onDestroy: Activity destroyed.")
         isCreated = false
+        shownDialog?.dismiss()
+        shownDialog = null
         super.onDestroy()
     }
 
@@ -898,17 +962,34 @@ class MainActivity: ComponentActivity() {
         Log.d(TAG, "onStopClickedAction: Stopping Service..")
         if(isBound) {
             analyzerService?.stopAnalyzer()
+        } else if (appStateRepository.analyzerRunning.value || appStateRepository.analyzerStartPending.value) {
+            // In the background (unbound since onStop) the stop goes the way of the notification's
+            // Stop button. The trial's end sends it from there too: without it the analyzer kept
+            // running and every usage-time save (30 s) showed another trial dialog.
+            Log.i(TAG, "onStopClickedAction: Service is not bound - stopping via ACTION_STOP")
+            try {
+                startService(Intent(this, AnalyzerService::class.java).setAction(AnalyzerService.ACTION_STOP))
+            } catch (e: IllegalStateException) {
+                // not allowed from the background without the foreground service
+                Log.w(TAG, "onStopClickedAction: could not reach the service: ${e.message}")
+            }
         } else {
-            Log.w(TAG, "onStopClickedAction: Service is not bound! Cannot stop Analyzer")
+            Log.w(TAG, "onStopClickedAction: Service is not bound and the analyzer is not running")
         }
     }
 
     private fun setFileSourceFromContentUri(uri: Uri) {
-        var filename: String? = null
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (nameIndex != -1 && cursor.moveToFirst())
-                filename = cursor.getString(nameIndex)
+        // Caught: the provider belongs to another app and may refuse with an exception (no
+        // permission, not exported).
+        val filename: String? = try {
+            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIndex != -1 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
+            }
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "setFileSourceFromContentUri: cannot read $uri", e)
+            mainViewModel.showSnackbar(SnackbarEvent(message = "Cannot open this file"))
+            return
         }
         Log.d(TAG, "setFileSourceFromContentUri: URI: $uri (Original Filename: $filename)")
         mainViewModel.setFilesourceUri(uri.toString(), filename)

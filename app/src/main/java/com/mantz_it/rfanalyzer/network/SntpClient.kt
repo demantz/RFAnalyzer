@@ -3,7 +3,9 @@ package com.mantz_it.rfanalyzer.network
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -36,6 +38,9 @@ object SntpClient {
     private const val OFFSET_TRANSMIT = 40
     /** Seconds from the NTP epoch (1900) to the Unix epoch (1970). */
     private const val NTP_TO_UNIX_SECONDS = 2_208_988_800L
+    /** A larger offset is not believed: a clock that wrong is not what this corrects, and an
+     *  on-path answer could otherwise move every sample and packet time by decades. */
+    internal const val MAX_OFFSET_MS = 24 * 3600_000L
 
     /** [offsetMs]: UTC minus the local wall clock. */
     class Measurement(val offsetMs: Long, val roundTripMs: Long, val server: String)
@@ -79,8 +84,12 @@ object SntpClient {
         socket.send(DatagramPacket(request, PACKET_SIZE, address, PORT))
         val response = ByteArray(PACKET_SIZE)
         val packet = DatagramPacket(response, PACKET_SIZE)
-        // the server echoes our transmit time as its originate time: skips a late answer to an earlier query
+        // the server echoes our transmit time as its originate time: skips a late answer to an earlier query,
+        // within one timeout in all - a stream of other datagrams must not keep the query waiting
         do {
+            val remainingMs = TIMEOUT_MS - (System.nanoTime() - t1Nanos) / 1_000_000
+            if (remainingMs <= 0) throw SocketTimeoutException("$server: no matching answer")
+            socket.soTimeout = remainingMs.toInt()
             socket.receive(packet)
         } while (!response.copyOfRange(OFFSET_ORIGINATE, OFFSET_ORIGINATE + 8)
                 .contentEquals(request.copyOfRange(OFFSET_TRANSMIT, OFFSET_TRANSMIT + 8)))
@@ -99,7 +108,9 @@ object SntpClient {
         if (stratum == 0 || stratum > 15 || leap == 3) throw IOException("$server: not synchronised (stratum $stratum, leap $leap)")
         val t2 = readTimestamp(response, OFFSET_RECEIVE)
         val t3 = readTimestamp(response, OFFSET_TRANSMIT)
-        return Measurement(offsetMs = ((t2 - t1) + (t3 - t4)) / 2, roundTripMs = (t4 - t1) - (t3 - t2), server = server)
+        val offsetMs = ((t2 - t1) + (t3 - t4)) / 2
+        if (abs(offsetMs) > MAX_OFFSET_MS) throw IOException("$server: implausible offset $offsetMs ms")
+        return Measurement(offsetMs = offsetMs, roundTripMs = (t4 - t1) - (t3 - t2), server = server)
     }
 
     /** NTP timestamp (32-bit seconds since 1900, 32-bit fraction) at [offset] as Unix ms. */

@@ -9,7 +9,6 @@ import com.mantz_it.rfanalyzer.analyzer.FftProcessor
 import com.mantz_it.rfanalyzer.analyzer.OverloadMonitor
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
-import java.lang.ref.WeakReference
 
 /**
  * <h1>RF Analyzer - Debug Control Receiver</h1>
@@ -39,16 +38,15 @@ class DebugControlReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "RFA_DBG"
-        private var service = WeakReference<AnalyzerService>(null)
         @Volatile private var statsThread: Thread? = null
         @Volatile private var probe: Pair<Long, Long>? = null
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        (peekService(context, Intent(context, AnalyzerService::class.java)) as? AnalyzerService.LocalBinder)?.let {
-            service = WeakReference(it.getService())
-        }
-        val asr = service.get()?.appStateRepository
+        // AnalyzerService.instance, not peekService(): after the service was destroyed and
+        // created again (a start on plug-in with the app in the background), peekService() went on
+        // handing out the destroyed instance, so stop and stats reached nothing.
+        val asr = AnalyzerService.instance?.appStateRepository
         if (asr == null) {
             Log.e(TAG, "AnalyzerService not bound - bring the activity to the front")
             return
@@ -71,21 +69,21 @@ class DebugControlReceiver : BroadcastReceiver() {
         }
         when (intent.getStringExtra("cmd")) {
             "start" -> {
-                val s = service.get()
+                val s = AnalyzerService.instance
                 if (s == null) Log.e(TAG, "start: AnalyzerService not bound (is the activity in front?)")
                 else if (!asr.analyzerRunning.value) {
                     asr.analyzerStartPending.set(true)
                     Log.i(TAG, "start: ${s.startAnalyzer()}")
                 }
             }
-            "stop" -> service.get()?.stopAnalyzer().also { Log.i(TAG, "stop") }
+            "stop" -> AnalyzerService.instance?.stopAnalyzer().also { Log.i(TAG, "stop") }
             "overload" -> OverloadMonitor.reportMissedDeadline("debug").also { Log.i(TAG, "overload") }
         }
         intent.getStringExtra("record")?.let { arg ->
             // record=name,ms : raw source packets into <external files dir>/name (adb pull-able)
             val (name, ms) = arg.split(",").let { it[0].trim() to it.getOrElse(1) { "2000" }.trim().toLong() }
             val file = java.io.File(context.getExternalFilesDir(null), name)
-            val scheduler = service.get()?.scheduler
+            val scheduler = AnalyzerService.instance?.scheduler
             if (scheduler == null) Log.e(TAG, "record: no scheduler")
             else scheduler.startRecording(
                 java.io.BufferedOutputStream(java.io.FileOutputStream(file)),
@@ -130,7 +128,7 @@ class DebugControlReceiver : BroadcastReceiver() {
                 while (!Thread.currentThread().isInterrupted) {
                     Thread.sleep(1000)
                     if (!asr.analyzerRunning.value) continue
-                    val fft = service.get()?.fftProcessor
+                    val fft = AnalyzerService.instance?.fftProcessor
                     val sb = StringBuilder()
                     sb.append("sr=${asr.sourceSampleRate.value} f=${asr.sourceFrequency.value} fft=${asr.fftSize.value} pad=${"%.2f".format(asr.fftPaddingRatio.value)}")
                     sb.append(" fpsSet=${asr.waterfallFps.value} fps=${"%.1f".format(fft?.actualFftFramesPerSecond ?: -1f)} ovl=${OverloadMonitor.state.value.level}")

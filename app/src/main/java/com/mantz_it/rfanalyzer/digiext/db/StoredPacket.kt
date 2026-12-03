@@ -111,12 +111,16 @@ internal abstract class PacketSpec<Ph : Any, D : Any>(
     ) = StoredPacket(
         rowId = rowId, mode = mode, timestampMs = timestampMs, endTimestampMs = endTimestampMs,
         frequencyHz = frequencyHz, raw = raw, phy = phy, data = data,
-        objectKey = objectKey(raw, phy, data), secondaryObjectKey = secondaryObjectKey(raw, phy, data),
+        objectKey = objectKey(raw, phy, data)?.withoutLoneSurrogates(),
+        secondaryObjectKey = secondaryObjectKey(raw, phy, data)?.withoutLoneSurrogates(),
         parserVersion = parserVersion,
     )
 
+    /** The packet's row. Text stored from it never holds an unpaired surrogate - see
+     *  [withoutLoneSurrogates]. */
     fun toRow(packet: StoredPacket<Ph, D>, json: Json = storageJson): PacketEntity {
-        val payloadJson = json.encodeToString(dataSerializer, packet.data)
+        val payloadJson = json.encodeToString(dataSerializer, packet.data).withoutLoneSurrogates()
+        checkStorableSize(payloadJson, "$mode packet")
         return PacketEntity(
             id = packet.rowId,
             mode = mode,
@@ -127,10 +131,10 @@ internal abstract class PacketSpec<Ph : Any, D : Any>(
             secondaryObjectKey = packet.secondaryObjectKey,
             // Bytes hands out copies only; Room never writes into the array.
             raw = packet.raw?.toByteArray(),
-            phyJson = phySerializer?.let { json.encodeToString(it, packet.phy) },
+            phyJson = phySerializer?.let { json.encodeToString(it, packet.phy).withoutLoneSurrogates() },
             payloadJson = payloadJson,
             parserVersion = packet.parserVersion,
-            searchText = genericSearchText(packet.objectKey, payloadJson, json, searchTerms(packet)),
+            searchText = genericSearchText(packet.objectKey, payloadJson, json, searchTerms(packet)).forSearch(),
         )
     }
 
@@ -158,7 +162,7 @@ internal abstract class PacketSpec<Ph : Any, D : Any>(
             data = parse(raw, stored.phy), endTimestampMs = stored.endTimestampMs, rowId = stored.rowId,
         )
         // Compared as stored, so a field without content equality cannot make every row look changed.
-        if (json.encodeToString(dataSerializer, fresh.data) == entity.payloadJson && fresh.parserVersion == stored.parserVersion) return null
+        if (json.encodeToString(dataSerializer, fresh.data).withoutLoneSurrogates() == entity.payloadJson && fresh.parserVersion == stored.parserVersion) return null
         return Reparsed(Interpreted(this, fresh), newIdentity = !fresh.objectKey.isNullOrEmpty() && fresh.objectKey != stored.objectKey)
     }
 

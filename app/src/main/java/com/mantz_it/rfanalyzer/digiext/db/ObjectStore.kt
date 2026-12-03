@@ -61,6 +61,14 @@ internal class ObjectFamily<S : Any>(
 
 internal const val DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000L
 
+/** The most objects of one kind kept in memory ([ObjectStore.live]): far more than are ever heard
+ *  at once - a few hundred aircraft near an airport. */
+internal const val MAX_LIVE_OBJECTS = 5_000
+
+/** How far ahead of the wall clock a packet's time is believed (sample times carry an SNTP
+ *  correction, a KiwiSDR's GPS time): beyond it, [ObjectStore.update] takes the packet as heard now. */
+internal const val FUTURE_TOLERANCE_MS = 60_000L
+
 /** Decodes a stored row into its [TrackedObject], migrating an older state version first. */
 internal fun <S : Any> TrackedObjectEntity.toTrackedObject(family: ObjectFamily<S>, json: Json = storageJson): TrackedObject<S> =
     toTrackedObject(decodeState(family, json))
@@ -111,13 +119,16 @@ internal class TrackedObjectListDecoder<S : Any>(private val family: ObjectFamil
     }
 }
 
+/** The object's row. Text stored from it never holds an unpaired surrogate - see [withoutLoneSurrogates]. */
 internal fun <S : Any> TrackedObject<S>.toEntity(family: ObjectFamily<S>, json: Json = storageJson): TrackedObjectEntity {
-    val stateJson = json.encodeToString(family.serializer, state)
+    val stateJson = json.encodeToString(family.serializer, state).withoutLoneSurrogates()
+    checkStorableSize(stateJson, "$kind $key")
+    val displayName = displayName.withoutLoneSurrogates().takeWhole(MAX_DISPLAY_NAME_CHARS)
     return TrackedObjectEntity(
-        mode = kind.mode, kind = kind, objectKey = key, displayName = displayName,
+        mode = kind.mode, kind = kind, objectKey = key.withoutLoneSurrogates(), displayName = displayName,
         firstSeenMs = firstSeenMs, lastSeenMs = lastSeenMs, packetCount = packetCount,
         frequencyHz = frequencyHz, lat = lat, lon = lon,
-        searchText = genericSearchText(key, stateJson, json, extraTerms = listOf(displayName)),
+        searchText = genericSearchText(key, stateJson, json, extraTerms = listOf(displayName)).forSearch(),
         stateJson = stateJson, stateVersion = family.stateVersion,
     )
 }
@@ -180,7 +191,7 @@ internal class ObjectStore<S : Any>(
      *    but never overwrites the state - the state always describes the newest packet.
      */
     suspend fun update(
-        key: String,
+        objectKey: String,
         timestampMs: Long,
         frequencyHz: Long?,
         counts: Boolean = true,
@@ -189,16 +200,23 @@ internal class ObjectStore<S : Any>(
         create: () -> S,
         fold: (S) -> S,
     ) {
-        val entry = entries[key] ?: Entry(restore(key) ?: newObject(key, timestampMs, create())).also { entries[key] = it }
+        // The key is what the row is stored and found by: the same form in memory as in the table.
+        val key = objectKey.withoutLoneSurrogates()
+        // A packet stamped in the future (a recording named with a future date, a bad clock offset)
+        // counts as heard now: stamped years ahead it would stay the newest for good, and no genuine
+        // packet could change the object again.
+        val ts = if (timestampMs > nowMs + FUTURE_TOLERANCE_MS) nowMs else timestampMs
+        val entry = entries[key] ?: Entry(restore(key) ?: newObject(key, ts, create())).also { entries[key] = it }
         val old = entry.obj
-        val newest = timestampMs >= old.lastSeenMs
+        val newest = ts >= old.lastSeenMs
         val state = if (trusted && newest) fold(old.state) else old.state
-        val position = family.position?.invoke(state)
+        // What the Map is handed: on the globe, whatever a parser let through.
+        val position = family.position?.invoke(state)?.takeIf { isPlausiblePosition(it.lat, it.lon) }
         val ownFrequencyHz = if (counts && newest && frequencyHz != null) frequencyHz else old.frequencyHz
         entry.obj = old.copy(
             displayName = family.displayName(key, state),
-            firstSeenMs = minOf(old.firstSeenMs, timestampMs),
-            lastSeenMs = maxOf(old.lastSeenMs, timestampMs),
+            firstSeenMs = minOf(old.firstSeenMs, ts),
+            lastSeenMs = maxOf(old.lastSeenMs, ts),
             packetCount = if (counts) old.packetCount + 1 else old.packetCount,
             frequencyHz = ownFrequencyHz ?: family.fallbackFrequencyHz?.invoke(state),
             lat = position?.lat,
@@ -206,7 +224,7 @@ internal class ObjectStore<S : Any>(
             state = state,
         )
         if (family.trail && position != null && (position.lat != old.lat || position.lon != old.lon)) {
-            entry.trail.addPosition(position.lat, position.lon, timestampMs)
+            entry.trail.addPosition(position.lat, position.lon, ts)
         }
         entry.dirty = true
         entry.touchedAtMs = nowMs
@@ -234,9 +252,27 @@ internal class ObjectStore<S : Any>(
         }
     }
 
-    /** The rows for every object changed since the last [markClean]. */
-    fun dirtyEntities(): List<TrackedObjectEntity> =
-        entries.values.filter { it.dirty }.map { it.obj.toEntity(family, json) }
+    /**
+     * The rows for every object changed since the last [markClean]. An object whose state cannot be
+     * encoded is dropped from memory instead - its stored row stays as it was - so it cannot fail
+     * every later commit.
+     */
+    fun dirtyEntities(): List<TrackedObjectEntity> {
+        val rows = ArrayList<TrackedObjectEntity>()
+        val iterator = entries.values.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (!entry.dirty) continue
+            try {
+                rows += entry.obj.toEntity(family, json)
+            } catch (e: Exception) {
+                Log.e(TAG, "Dropping ${family.kind} ${entry.obj.key}: its state cannot be stored", e)
+                iterator.remove()
+                changedSincePublish = true
+            }
+        }
+        return rows
+    }
 
     fun markClean() {
         entries.values.forEach { it.dirty = false }
@@ -255,9 +291,18 @@ internal class ObjectStore<S : Any>(
         }
     }
 
-    /** Drops objects not touched for [ObjectFamily.idleTimeoutMs]. Never drops an unwritten change. */
+    /**
+     * Drops objects not touched for [ObjectFamily.idleTimeoutMs], and beyond [MAX_LIVE_OBJECTS] those
+     * touched longest ago - a transmitter inventing addresses must not fill the memory within one
+     * idle timeout. Never drops an unwritten change.
+     */
     fun evictIdle(nowMs: Long) {
         if (entries.values.removeAll { !it.dirty && nowMs - it.touchedAtMs > family.idleTimeoutMs }) {
+            changedSincePublish = true
+        }
+        if (entries.size > MAX_LIVE_OBJECTS) {
+            entries.entries.filter { !it.value.dirty }.sortedBy { it.value.touchedAtMs }
+                .take(entries.size - MAX_LIVE_OBJECTS).forEach { entries.remove(it.key) }
             changedSincePublish = true
         }
     }

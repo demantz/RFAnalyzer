@@ -25,7 +25,16 @@ object AprsInfoParser {
      * the packet's destination callsign (the AX.25 destination address, TNC2's "TO"): a Mic-E report
      * carries its latitude there.
      */
-    fun parseAprsInfo(infoBytes: ByteArray, destination: String? = null): AprsInfo {
+    fun parseAprsInfo(infoBytes: ByteArray, destination: String? = null): AprsInfo = parseAprsInfo(infoBytes, destination, depth = 0)
+
+    /**
+     * How many third-party wrappers are unwrapped. Real traffic nests one level, two where a
+     * gateway relays relayed traffic; every level stores its inner packet in full, and the parse,
+     * the stored JSON and its decode all recurse per level - so a deeper chain is kept as raw text.
+     */
+    internal const val MAX_THIRD_PARTY_DEPTH = 4
+
+    private fun parseAprsInfo(infoBytes: ByteArray, destination: String?, depth: Int): AprsInfo {
         val infoStr = try {
             String(infoBytes, charset("ISO-8859-1")).trimEnd('\r', '\n')
         } catch (e: Exception) {
@@ -40,7 +49,7 @@ object AprsInfoParser {
             ';' -> parseObject(infoStr)
             ':' -> parseMessage(infoStr)
             'T' -> parseTelemetry(infoStr)
-            '}' -> parseThirdParty(infoStr)
+            '}' -> parseThirdParty(infoStr, depth)
             '>' -> parseStatus(infoStr)
             '$' -> parseRawGps(infoStr)
             else -> UnknownAprsInfo(raw = infoStr)
@@ -321,16 +330,18 @@ object AprsInfoParser {
     /* -----------------------
        Third-party wrapper: starts with '}' and then contains a nested APRS packet in TNC2 form.
        Its header names the originating station and the destination (a Mic-E report's latitude);
-       its Information Part (after the first ':') is parsed recursively.
+       its Information Part (after the first ':') is parsed recursively, up to
+       MAX_THIRD_PARTY_DEPTH wrappers deep.
        ----------------------- */
-    private fun parseThirdParty(info: String): AprsInfo {
+    private fun parseThirdParty(info: String, depth: Int): AprsInfo {
         // e.g. "}WHO-IS>APJIW4,TCPIP,WB2OSZ-5*::WB2OSZ-7 :C/ARRL ..."
         val rest = info.substring(1)
+        val unwrap = depth < MAX_THIRD_PARTY_DEPTH
         // the info field was read as ISO-8859-1: back to its bytes the same way
         val header = Tnc2FrameParser.splitHeader(rest.toByteArray(Charsets.ISO_8859_1))
         if (header != null) {
-            val innerParsed = if (header.bodyBytes.isEmpty()) null else try {
-                parseAprsInfo(header.bodyBytes, header.toCall)
+            val innerParsed = if (header.bodyBytes.isEmpty() || !unwrap) null else try {
+                parseAprsInfo(header.bodyBytes, header.toCall, depth + 1)
             } catch (e: Exception) {
                 null
             }
@@ -339,8 +350,8 @@ object AprsInfoParser {
         // no "SOURCE>DEST" header: the information part is whatever follows the first ':'
         val firstColon = rest.indexOf(':')
         if (firstColon >= 0 && firstColon + 1 < rest.length) {
-            val innerParsed = try {
-                parseAprsInfo(rest.substring(firstColon + 1).toByteArray(Charsets.ISO_8859_1))
+            val innerParsed = if (!unwrap) null else try {
+                parseAprsInfo(rest.substring(firstColon + 1).toByteArray(Charsets.ISO_8859_1), null, depth + 1)
             } catch (e: Exception) {
                 null
             }

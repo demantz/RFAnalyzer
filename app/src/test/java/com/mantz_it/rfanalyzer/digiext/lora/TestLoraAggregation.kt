@@ -67,6 +67,53 @@ class TestLoraAggregation {
         ),
     )
 
+    private fun meshCore(type: MeshCorePayloadType, info: com.mantz_it.rfanalyzer.digiext.lora.MeshCoreInfo) = MeshCorePacket(
+        routeType = MeshCoreRouteType.FLOOD, payloadType = type, payloadVersion = 0,
+        transportCodes = null, pathHashSize = 1, path = emptyList(), info = info,
+    )
+
+    private fun signedAdvert(name: String, publicKey: ByteArray, timestamp: Long, nodeType: Int) = meshCore(
+        MeshCorePayloadType.ADVERT,
+        MeshCoreAdvert(
+            publicKey = Bytes(publicKey), timestamp = timestamp, signature = Bytes(ByteArray(64)), flags = nodeType,
+            latitude = null, longitude = null, feature1 = null, feature2 = null, name = name, signatureValid = true,
+        ),
+    )
+
+    /**
+     * A node's name and type come from its signed adverts, never older than the one it has: an
+     * unsigned discovery response or anonymous request naming its key is only heard, a recorded
+     * advert played back changes nothing, a newer advert does.
+     */
+    @Test
+    fun onlyANewerSignedAdvertChangesWhatAVerifiedNodeIs() {
+        val key = ByteArray(32) { it.toByte() }
+        val nodes = aggregateMeshCoreNodes(listOf(
+            loraFrame(signedAdvert("Repeater A", key, timestamp = 1_000, nodeType = com.mantz_it.rfanalyzer.digiext.lora.MESHCORE_NODE_REPEATER), ts = 1_000),
+            loraFrame(meshCore(MeshCorePayloadType.CONTROL, com.mantz_it.rfanalyzer.digiext.lora.MeshCoreDiscoverResponse(com.mantz_it.rfanalyzer.digiext.lora.MESHCORE_NODE_CHAT, 0f, 1L, Bytes(key))), ts = 2_000),
+            loraFrame(meshCore(MeshCorePayloadType.ANON_REQ, com.mantz_it.rfanalyzer.digiext.lora.MeshCoreAnonRequest(Bytes(byteArrayOf(1)), Bytes(key), Bytes(ByteArray(2)), Bytes(ByteArray(16)))), ts = 3_000),
+            loraFrame(signedAdvert("Old name", key, timestamp = 500, nodeType = com.mantz_it.rfanalyzer.digiext.lora.MESHCORE_NODE_CHAT), ts = 4_000),
+        ))
+        val node = nodes.single()
+        assertEquals(4, node.packetCount)
+        assertEquals("Repeater A", node.state.name)
+        assertEquals(true, node.state.isRepeater)
+        assertEquals(false, node.state.isChatNode)
+        assertEquals(MeshCorePayloadType.ADVERT, node.state.lastPayloadType)
+
+        val renamed = aggregateMeshCoreNodes(listOf(
+            loraFrame(signedAdvert("Repeater A", key, timestamp = 1_000, nodeType = com.mantz_it.rfanalyzer.digiext.lora.MESHCORE_NODE_REPEATER), ts = 1_000),
+            loraFrame(signedAdvert("Repeater B", key, timestamp = 2_000, nodeType = com.mantz_it.rfanalyzer.digiext.lora.MESHCORE_NODE_REPEATER), ts = 5_000),
+        )).single()
+        assertEquals("Repeater B", renamed.state.name)
+
+        // A node known only from a discovery response still learns its type from it.
+        val unverified = aggregateMeshCoreNodes(listOf(
+            loraFrame(meshCore(MeshCorePayloadType.CONTROL, com.mantz_it.rfanalyzer.digiext.lora.MeshCoreDiscoverResponse(com.mantz_it.rfanalyzer.digiext.lora.MESHCORE_NODE_CHAT, 0f, 1L, Bytes(key))), ts = 2_000),
+        )).single()
+        assertEquals(true, unverified.state.isChatNode)
+    }
+
     private fun groupText(senderName: String) = MeshCorePacket(
         routeType = MeshCoreRouteType.FLOOD, payloadType = MeshCorePayloadType.GRP_TXT, payloadVersion = 0,
         transportCodes = null, pathHashSize = 1, path = emptyList(),

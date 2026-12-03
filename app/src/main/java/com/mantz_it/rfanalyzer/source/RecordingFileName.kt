@@ -29,8 +29,14 @@ data class RecordingFileName(
     companion object {
         private val TIMESTAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")
 
-        fun parse(filename: String, zone: ZoneId = ZoneId.systemDefault()): RecordingFileName =
-            RecordingFileName(formatOf(filename), frequencyOf(filename), sampleRateOf(filename), startTimeOf(filename, zone))
+        /** A start time further ahead than this is not believed: packets would be stamped with it. */
+        private const val MAX_START_AHEAD_MS = 24 * 3600_000L
+
+        fun parse(filename: String, zone: ZoneId = ZoneId.systemDefault(), nowMs: Long = System.currentTimeMillis()): RecordingFileName =
+            RecordingFileName(
+                formatOf(filename), frequencyOf(filename), sampleRateOf(filename),
+                startTimeOf(filename, zone)?.takeIf { it <= nowMs + MAX_START_AHEAD_MS },
+            )
 
         private fun formatOf(name: String): FilesourceFileFormat? {
             // The hardware name wins over the extension: .cs16 is AIRSPY's and HYDRASDR's layout.
@@ -58,9 +64,10 @@ data class RecordingFileName(
         private fun frequencyOf(name: String): Long? = numberWithUnit(name, "mhz", 1_000_000)
             ?: numberWithUnit(name, "khz", 1_000) ?: numberWithUnit(name, "hz", 1)
 
+        /** Null also for a number whose value overflows - a name decides nothing beyond a Long. */
         private fun numberWithUnit(name: String, unit: String, factor: Long): Long? =
             Regex("""(?:^|[_\-\s])(\d+)$unit(?![a-z])""", RegexOption.IGNORE_CASE).find(name)
-                ?.groupValues?.get(1)?.toLongOrNull()?.times(factor)
+                ?.groupValues?.get(1)?.toLongOrNull()?.let { runCatching { Math.multiplyExact(it, factor) }.getOrNull() }
 
         private fun startTimeOf(name: String, zone: ZoneId): Long? = runCatching {
             LocalDateTime.parse(name.substringBefore("_"), TIMESTAMP_FORMAT).atZone(zone).toInstant().toEpochMilli()

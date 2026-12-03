@@ -392,6 +392,29 @@ class TestAprsInfoParser {
         assertEquals("status", (info.innerInfo as StatusInfo).text)
     }
 
+    /** Relayed relayed traffic is unwrapped as deep as real traffic goes; a deeper chain stays raw
+     *  text instead of recursing once per level (thousands of levels fit in a frame). */
+    @Test
+    fun thirdPartyNestingIsUnwrappedToALimit() {
+        val two = AprsInfoParser.parseAprsInfo("}A>B:}C>D:>status".toByteArray()) as ThirdPartyInfo
+        assertEquals("status", ((two.innerInfo as ThirdPartyInfo).innerInfo as StatusInfo).text)
+
+        val deep = AprsInfoParser.parseAprsInfo(("}" + "A>B:}".repeat(AprsInfoParser.MAX_THIRD_PARTY_DEPTH + 3) + "C>D:>status").toByteArray())
+        var levels = 0
+        var info: AprsInfo? = deep
+        while (info is ThirdPartyInfo) { levels++; info = info.innerInfo }
+        assertEquals(AprsInfoParser.MAX_THIRD_PARTY_DEPTH + 1, levels)
+        assertNull(info)
+
+        // 6400 levels once overflowed a binder thread's stack
+        var error: Throwable? = null
+        val thread = Thread(null, {
+            try { AprsInfoParser.parseAprsInfo(("}" + ":}".repeat(6400) + ">x").toByteArray()) } catch (t: Throwable) { error = t }
+        }, "aprs", 1L shl 20)
+        thread.start(); thread.join()
+        assertNull(error)
+    }
+
     // --- Objects ---
 
     private fun objectReport(info: String) = AprsInfoParser.parseAprsInfo(info.toByteArray(Charsets.ISO_8859_1)) as ObjectReport

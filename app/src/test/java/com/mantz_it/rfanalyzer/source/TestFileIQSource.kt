@@ -106,4 +106,30 @@ class TestFileIQSource {
         }
         assertArrayEquals(intArrayOf(1_000_000), source.supportedSampleRates)
     }
+
+    /** Every buffer of the demodulation chain is sized by the packet: at high rates it is that of
+     *  the USB drivers, not 1/20 s (8 MB of floats per buffer at 20 MSps). */
+    @Test
+    fun packetsOfHighRatesAreCapped() {
+        val source = FileIQSource()
+        val file = tmp.newFile("x.cs8")
+        for ((rate, samples) in listOf(20_000_000 to 131_072, 2_621_440 to 131_072, 2_400_000 to 120_000, 10 to 1)) {
+            source.init(fileUri(file), mock(ContentResolver::class.java), rate, 0L, false, FilesourceFileFormat.HACKRF, 0L)
+            assertEquals("$rate Sps", samples * 2, source.packetSize)
+        }
+    }
+
+    /** A rate no source delivers (from the user or a file name) once overflowed the packet size on
+     *  Play - NegativeArraySizeException or an OutOfMemoryError on the main thread. */
+    @Test
+    fun anUnsupportedSampleRateFailsTheOpenWithAnError() {
+        val file = tmp.newFile("rec_1500MSps.cu8").apply { writeBytes(ByteArray(4800)) }
+        for (rate in listOf(1_500_000_000, -64_748_364, 0, 21_000_000)) {
+            errors.clear()
+            val source = FileIQSource()
+            assertEquals(false, source.init(fileUri(file), mock(ContentResolver::class.java), rate, 7_100_000L, false, FilesourceFileFormat.RTLSDR, start))
+            assertEquals(false, source.open(mock(android.content.Context::class.java), callback))
+            assertEquals(1, errors.size)
+        }
+    }
 }

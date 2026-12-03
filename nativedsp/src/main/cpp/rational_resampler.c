@@ -83,12 +83,12 @@ Java_com_mantz_1it_nativedsp_NativeRationalResampler_nativeResample(
         jfloatArray inRe, jfloatArray inIm, jint offset, jint length,
         jfloatArray outRe, jfloatArray outIm, jint outOffset, jint outCapacity) {
 
-    if (!handle) return 0;
+    // Nothing to resample: the delay-line push below reads bufInRe[0] whatever `length` is.
+    if (!handle || length <= 0) return 0;
     ResamplerInstance *inst = (ResamplerInstance *) handle;
 
     // Copy only the sub-ranges touched: [offset, offset+length) of the input, and up to
-    // (outCapacity - outOffset) of the output. Assumes length >= 1, like the Kotlin version:
-    // the delay-line push before the loop reads bufInRe[0] whatever `length` is.
+    // (outCapacity - outOffset) of the output.
     float *bufInRe = (float *) malloc((size_t) length * sizeof(float));
     float *bufInIm = (float *) malloc((size_t) length * sizeof(float));
     int maxProduced = outCapacity - outOffset;
@@ -106,6 +106,10 @@ Java_com_mantz_1it_nativedsp_NativeRationalResampler_nativeResample(
 
     (*env)->GetFloatArrayRegion(env, inRe, offset, length, bufInRe);
     (*env)->GetFloatArrayRegion(env, inIm, offset, length, bufInIm);
+    if ((*env)->ExceptionCheck(env)) { // offset/length outside the arrays: the Java caller gets the exception
+        free(bufInRe); free(bufInIm); free(bufOutRe); free(bufOutIm);
+        return 0;
+    }
 
     const int interpolation = inst->interpolation;
     const int decimation = inst->decimation;

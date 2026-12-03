@@ -43,10 +43,14 @@ class Scheduler(
          *  notices a burst only some frames after it began, and a recording must keep its start. */
         private const val PREROLL_MS = 400L
         private const val LOGTAG = "Scheduler"
+
+        /** How many packets of [samplesPerPacket] the demodulator queue holds (all allocated at the start). */
+        fun demodQueueSize(samplesPerPacket: Int): Int =
+            (DEMOD_QUEUE_SAMPLES / samplesPerPacket.coerceAtLeast(1)).coerceIn(MIN_DEMOD_QUEUE_SIZE, MAX_DEMOD_QUEUE_SIZE)
     }
 
     private val samplesPerPacket = source.packetSize / source.bytesPerSample
-    private val demodQueueSize = (DEMOD_QUEUE_SAMPLES / samplesPerPacket.coerceAtLeast(1)).coerceIn(MIN_DEMOD_QUEUE_SIZE, MAX_DEMOD_QUEUE_SIZE)
+    private val demodQueueSize = demodQueueSize(samplesPerPacket)
     /** The pre-roll goes to the demodulator only while it has more free buffers than this - it
      *  must never fill the queue (that counts as overload). */
     private val demodFreeBuffersKept = demodQueueSize / 4

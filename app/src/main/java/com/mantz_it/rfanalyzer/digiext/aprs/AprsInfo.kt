@@ -290,6 +290,9 @@ data class StatusInfo(
 @SerialName("RawGpsOrUltimeterInfo")
 data class RawGpsOrUltimeterInfo(
     val raw: String,
+    /** Stored as "sentence": "type" is the JSON class discriminator of [AprsInfo], and a property of
+     *  that name makes every encode of this class fail. */
+    @SerialName("sentence")
     val type: String?,          // e.g. "GPRMC"
     val valid: Boolean?,        // A = valid, V = void
     val latitude: Double?,      // decimal degrees

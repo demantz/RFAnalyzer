@@ -45,7 +45,7 @@ phone both practical and fun.
 **Video Tutorial:**
 
 <div style="text-align: center;">
-  <a target="_blank" href="https://www.youtube.com/watch?v=sui54fqbImw">
+  <a target="_blank" href="https://www.youtube.com/watch?v=Wa7WnWIl0Ss">
     <img src="./docs/assets/RF Analyzer Quick Start Tutorial Thumbnail.png" style="max-width: 100%; height: auto; width: 400px; border: 2px solid #888; border-radius: 28px;" alt="YouTube Tutorial">
   </a>
 </div>

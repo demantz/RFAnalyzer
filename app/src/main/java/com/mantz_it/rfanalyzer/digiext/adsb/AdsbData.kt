@@ -29,6 +29,7 @@ import com.mantz_it.rfanalyzer.digiext.db.LatLon
 import com.mantz_it.rfanalyzer.digiext.db.TrackedObject
 import com.mantz_it.rfanalyzer.digiext.db.ObjectFamily
 import com.mantz_it.rfanalyzer.digiext.db.ObjectKind
+import com.mantz_it.rfanalyzer.digiext.db.isPlausiblePosition
 import com.mantz_it.rfanalyzer.digiext.db.ObjectStore
 
 /**
@@ -139,6 +140,7 @@ data class AdsbAircraft(
     /** Accepts a decoded position unless it implies an implausible jump from the last one (see
      *  ADSB_MAX_PLAUSIBLE_SPEED_MPS); always accepts when there is no earlier position. */
     fun withPosition(newLat: Double, newLon: Double, timestampMs: Long): AdsbAircraft {
+        if (!isPlausiblePosition(newLat, newLon)) return this
         if (lat != null && lon != null && positionMs > 0) {
             val dtSeconds = (timestampMs - positionMs) / 1000.0
             if (dtSeconds > 0 && haversineMeters(lat, lon, newLat, newLon) / dtSeconds > ADSB_MAX_PLAUSIBLE_SPEED_MPS) return this
@@ -279,6 +281,8 @@ internal fun cprDecodeAirborne(even: CprHalf, odd: CprHalf): Pair<Double, Double
     var lat1 = (360.0 / 59) * (((j % 59) + 59) % 59 + cprLat1)
     if (lat0 >= 270) lat0 -= 360
     if (lat1 >= 270) lat1 -= 360
+    // A pair of zone indices that lands beyond a pole is no position (DO-260B A.1.7.7).
+    if (lat0 !in -90.0..90.0 || lat1 !in -90.0..90.0) return null
     if (cprNL(lat0) != cprNL(lat1)) return null
     val useEven = even.timestampMs >= odd.timestampMs
     val lat = if (useEven) lat0 else lat1

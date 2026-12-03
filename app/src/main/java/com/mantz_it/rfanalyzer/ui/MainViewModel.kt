@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.ui
 
 import com.mantz_it.rfanalyzer.source.RecordingFileName
+import com.mantz_it.rfanalyzer.source.FileIQSource
 import com.mantz_it.rfanalyzer.source.KiwiSdrSource
 import com.mantz_it.rfanalyzer.location.CountrySource
 import com.mantz_it.rfanalyzer.database.StationFilter
@@ -91,6 +92,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
@@ -132,6 +134,7 @@ import com.mantz_it.rfanalyzer.database.DownloadState
 import com.mantz_it.rfanalyzer.database.StationImporterExporter
 import com.mantz_it.rfanalyzer.database.KiwiSdrPublicListRepository
 import com.mantz_it.rfanalyzer.network.KiwiSdrPublicEntry
+import com.mantz_it.rfanalyzer.network.RemoteHost
 import com.mantz_it.rfanalyzer.network.SntpClient
 import com.mantz_it.rfanalyzer.ui.composable.Quintuple
 import com.mantz_it.rfanalyzer.ui.tabs.normalizeChannelWidth
@@ -375,8 +378,12 @@ class MainViewModel @Inject constructor(
     }
     private fun deleteAllRecordings() = viewModelScope.launch(Dispatchers.IO) { recordingDao.deleteAllRecordings() }
 
-    // Stations Database
-    val allBookmarkLists = stationRepository.getAllBookmarkLists().stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
+    // Stations Database. A read that fails (a row too large for the cursor) leaves the list
+    // empty: these flows run from the start screen, where a throw would end the app at every start.
+    private fun <T> Flow<List<T>>.emptyOnFailure(what: String): Flow<List<T>> =
+        catch { e -> Log.e(TAG, "$what could not be read", e); emit(emptyList()) }
+
+    val allBookmarkLists = stationRepository.getAllBookmarkLists().emptyOnFailure("Bookmark lists").stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
     @OptIn(ExperimentalCoroutinesApi::class)
     val displayedStations: StateFlow<List<StationWithBookmarkList>> =
         combine(
@@ -391,6 +398,7 @@ class MainViewModel @Inject constructor(
                 val filter = if(useCustomFilter) filterFft else filterList
                 stationRepository.getFilteredStations(filter, minFrequency = start - bufferZone, maxFrequency = end + bufferZone)
             }
+            .emptyOnFailure("Stations")
             .stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -407,10 +415,11 @@ class MainViewModel @Inject constructor(
                 val filter = if(useCustomFilter) filterFft else filterList
                 stationRepository.getFilteredBands(filter, minFrequency = start - bufferZone, maxFrequency = end + bufferZone)
             }
+            .emptyOnFailure("Bands")
             .stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
 
-    val stationFavorites = stationRepository.getFavoriteStations().stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
-    val bandFavorites = stationRepository.getFavoriteBands().stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
+    val stationFavorites = stationRepository.getFavoriteStations().emptyOnFailure("Favorite stations").stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
+    val bandFavorites = stationRepository.getFavoriteBands().emptyOnFailure("Favorite bands").stateIn(scope = viewModelScope, started = SharingStarted.WhileSubscribed(5_000), initialValue = emptyList())
 
     // Location (LocationRepository): the sheet is opened from Settings or by a feature that needs more than is known
     val userLocation: StateFlow<UserLocation> = locationRepository.location
@@ -770,6 +779,8 @@ class MainViewModel @Inject constructor(
     private val _mapFocusRequest = MutableStateFlow<MapFocusRequest?>(null)
     val mapFocusRequest: StateFlow<MapFocusRequest?> = _mapFocusRequest
     fun requestMapFocus(markerId: String, lat: Double, lon: Double, track: Boolean = false) {
+        // The camera refuses a position off the globe with an exception nothing could catch.
+        if (!com.mantz_it.rfanalyzer.digiext.db.isPlausiblePosition(lat, lon)) return
         _mapFocusRequest.value = MapFocusRequest(markerId, lat, lon, track = track)
     }
     fun consumeMapFocusRequest() { _mapFocusRequest.value = null }
@@ -1086,20 +1097,24 @@ class MainViewModel @Inject constructor(
                 }
             }
         } else {
-            // Verify external server IP/Hostname is valid (RTL-SDR external server or KiwiSDR):
-            val hostToValidate = when {
+            // Verify external server IP/Hostname and port are valid (RTL-SDR external server or KiwiSDR):
+            val serverToValidate = when {
                 appStateRepository.sourceType.value == SourceType.RTLSDR && appStateRepository.rtlsdrExternalServerEnabled.value ->
-                    appStateRepository.rtlsdrExternalServerIP.value
+                    appStateRepository.rtlsdrExternalServerIP.value to appStateRepository.rtlsdrExternalServerPort.value
                 appStateRepository.sourceType.value == SourceType.KIWISDR ->
-                    appStateRepository.kiwiSdrHost.value
+                    appStateRepository.kiwiSdrHost.value to appStateRepository.kiwiSdrPort.value
                 else -> null
             }
-            if (hostToValidate != null) {
-                val ipRegex = Regex("^((25[0-5]|2[0-4]\\d|1\\d{2}|[1-9]?\\d)(\\.|$)){4}$")
-                val hostnameRegex = Regex("^(?=.{1,253}\$)([a-zA-Z0-9]([a-zA-Z0-9\\-]{0,61}[a-zA-Z0-9])?\\.)+[a-zA-Z]{2,}\$")
-                if (!(ipRegex.matches(hostToValidate) || hostnameRegex.matches(hostToValidate))) {
+            if (serverToValidate != null) {
+                val (hostToValidate, portToValidate) = serverToValidate
+                if (!RemoteHost.isValidHost(hostToValidate)) {
                     showSnackbar(SnackbarEvent(message = "Invalid IP or Hostname Value: $hostToValidate"))
                     Log.w(TAG,"onStartStopClicked: Invalid IP or Hostname: $hostToValidate")
+                    return
+                }
+                if (!RemoteHost.isValidPort(portToValidate)) {
+                    showSnackbar(SnackbarEvent(message = "Invalid Port: $portToValidate"))
+                    Log.w(TAG,"onStartStopClicked: Invalid port: $portToValidate")
                     return
                 }
             }
@@ -1833,10 +1848,30 @@ class MainViewModel @Inject constructor(
                         showSnackbar(SnackbarEvent(message = event.message))
                     is AppStateRepository.AnalyzerEvent.IQSourceInformation ->
                         showSnackbar(SnackbarEvent(message = event.message))
+                    is AppStateRepository.AnalyzerEvent.OutOfMemory -> showOutOfMemoryDialog()
                     null -> Log.e(TAG, "Event from AnalyzerService was null!")
                 }
             }
         }
+    }
+
+    /** The analyzer stopped at its start for lack of memory (AnalyzerService.startScheduler): what to lower. */
+    private fun showOutOfMemoryDialog() {
+        val asr = appStateRepository
+        val advice = buildList {
+            if (asr.manualFftSizeEnabled.value) add("Choose a smaller FFT Size in the Display tab, or turn Manual FFT Size off.")
+            if (asr.sourceSupportedSampleRates.value.size > 1) add("Choose a lower sample rate in the Source tab.")
+            if (!asr.enableLowPerformanceMode.value) add("Turn on Low-Performance Mode in the Settings tab.")
+            if (isEmpty()) add("Close RF Analyzer completely (swipe it away in the recent apps) and open it again.")
+        }
+        sendActionToUi(UiAction.ShowDialog(
+            title = "Not enough memory",
+            msg = "This device doesn't have enough memory for the current settings, so the analyzer was stopped. " +
+                    "To use less memory:\n\n" + advice.joinToString("\n") { "• $it" },
+            positiveButton = "OK",
+            negativeButton = "Help",
+            negativeAction = { openManual("troubleshooting.html#not-enough-memory") },
+        ))
     }
 
     private fun setViewportSampleRate(newSampleRate: Long) {
@@ -1999,7 +2034,8 @@ class MainViewModel @Inject constructor(
             val parsed = RecordingFileName.parse(filename)
             fileFormat = parsed.fileFormat ?: fileFormat
             frequency = parsed.frequencyHz ?: frequency
-            sampleRate = parsed.sampleRate ?: sampleRate
+            // A rate no source of the app delivers (the name may say anything) keeps the current one.
+            sampleRate = parsed.sampleRate?.takeIf { it in 1..FileIQSource.MAX_SAMPLE_RATE } ?: sampleRate
             timestamp = parsed.startTimeMs ?: timestamp
         }
         Log.i(TAG, "setFilesourceUri: [uri=$uri] [filename=$filename] [fileFormat=$fileFormat] [frequency=$frequency] [sampleRate=$sampleRate]")
@@ -2077,6 +2113,11 @@ class MainViewModel @Inject constructor(
                 Log.w(TAG, "startStationProviderDownload: Error during Download Job for ${provider.displayName}: ${e.message}")
                 stationProviderFailedAt[provider] = System.currentTimeMillis()
                 downloadState.set(DownloadState.Error(e.message ?: "Unknown error"))
+            } catch (e: OutOfMemoryError) {
+                // A download too big to parse: its memory is freed with this job, the app goes on.
+                Log.e(TAG, "startStationProviderDownload: ${provider.displayName} too large", e)
+                stationProviderFailedAt[provider] = System.currentTimeMillis()
+                downloadState.set(DownloadState.Error("Download too large"))
             } finally {
                 stationProviderDownloadJobs[provider] = null
             }

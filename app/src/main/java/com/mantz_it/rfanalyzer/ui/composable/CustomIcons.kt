@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.hypot
 import com.mantz_it.rfanalyzer.ui.RFAnalyzerTheme
 
 /**
@@ -498,6 +499,65 @@ val IconFrequencyBandOpen: ImageVector = ImageVector.Builder(
     }
 }.build()
 
+/** Three falling streams of bits: the bottom digit of each is the bright head, the trail above it fades. */
+val IconBinaryRain: ImageVector = ImageVector.Builder(
+    name = "BinaryRain",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f
+).apply {
+    val w = 4.4f
+    val h = 5.4f
+    val pitch = 6.3f
+    // (left edge, top of the first digit, digits top to bottom): heads at three different heights
+    val streams = listOf(Triple(2f, 1.4f, "011"), Triple(9.8f, 4.6f, "101"), Triple(17.6f, 1.4f, "10"))
+    for ((x, top, bits) in streams) {
+        val fade = if (bits.length == 3) listOf(0.3f, 0.6f, 1f) else listOf(0.45f, 1f)
+        bits.forEachIndexed { i, bit ->
+            path(fill = SolidColor(Color.Black), fillAlpha = fade[i], pathFillType = PathFillType.EvenOdd) {
+                if (bit == '1') binaryOne(x, top + i * pitch, w, h, 1.5f)
+                else binaryZero(x, top + i * pitch, w, h, 1.5f)
+            }
+        }
+    }
+}.build()
+
+/** A "0" in the cell (x, y, w, h) with stroke width s: a stadium-shaped ring, drawn for even-odd fill. */
+private fun PathBuilder.binaryZero(x: Float, y: Float, w: Float, h: Float, s: Float) {
+    roundedRect(x, y, w, h, w / 2)
+    roundedRect(x + s, y + s, w - 2 * s, h - 2 * s, w / 2 - s)
+}
+
+/** A "1" in the cell (x, y, w, h) with stroke width s: a bar just right of the centre, a flag down-left from its top. */
+private fun PathBuilder.binaryOne(x: Float, y: Float, w: Float, h: Float, s: Float) {
+    val barLeft = x + w / 2 - s / 4
+    val flagLeft = x + w * 0.08f
+    val drop = (barLeft - flagLeft) * 0.85f
+    val flagThickness = s * hypot(1f, 0.85f)   // vertical extent of a flag s wide at this slope
+    moveTo(barLeft, y)
+    horizontalLineTo(barLeft + s)
+    verticalLineTo(y + h)
+    horizontalLineTo(barLeft)
+    verticalLineTo(y + flagThickness)
+    lineTo(flagLeft, y + drop + flagThickness)
+    verticalLineTo(y + drop)
+    close()
+}
+
+private fun PathBuilder.roundedRect(x: Float, y: Float, w: Float, h: Float, r: Float) {
+    moveTo(x + r, y)
+    horizontalLineTo(x + w - r)
+    arcTo(r, r, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = x + w, y1 = y + r)
+    verticalLineTo(y + h - r)
+    arcTo(r, r, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = x + w - r, y1 = y + h)
+    horizontalLineTo(x + r)
+    arcTo(r, r, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = x, y1 = y + h - r)
+    verticalLineTo(y + r)
+    arcTo(r, r, 0f, isMoreThanHalf = false, isPositiveArc = true, x1 = x + r, y1 = y)
+    close()
+}
+
 @Preview(showBackground = true)
 @Composable
 fun BandIconPreview() {
@@ -555,6 +615,7 @@ fun OverlayIconPreview() {
 fun IconPreview() {
     Column {
         Icon(IconFrequencyFilter, contentDescription = null)
+        Icon(IconBinaryRain, contentDescription = null)
         OverlayIcon(
             Icons.Default.MenuBook,
             Icons.Default.Favorite,

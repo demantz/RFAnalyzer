@@ -170,7 +170,7 @@ fun AboutTabComposable(
         Row(modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = {
-                    val intent = Intent(Intent.ACTION_VIEW, "https://www.youtube.com/watch?v=sui54fqbImw".toUri())
+                    val intent = Intent(Intent.ACTION_VIEW, "https://www.youtube.com/watch?v=Wa7WnWIl0Ss".toUri())
                     context.startExternalActivity(intent)
                 },
                 shape = MaterialTheme.shapes.small,

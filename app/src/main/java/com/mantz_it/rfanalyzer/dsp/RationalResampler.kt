@@ -80,13 +80,9 @@ class RationalResampler(
         val staps = taps ?: designResamplerTaps(interpolation, decimation, fractionalBw, maxTaps)
         Log.d(LOGTAG, "designResamplerTaps generated ${staps.size} taps. (interpolation=${interpolation}, decimation=${decimation}, d=$d)")
 
-        // Round taps up to multiple of interpolation
-        val newTaps = staps.toMutableList()
-        var n = newTaps.size % interpolation
-        if (n > 0) {
-            n = interpolation - n
-            repeat(n) { newTaps.add(0f) }
-        }
+        // Round taps up to multiple of interpolation (zeros appended; a FloatArray, not a list of
+        // boxed floats: up to 10000 x 500 taps, ~100 MB boxed)
+        val newTaps = staps.copyOf((staps.size + interpolation - 1) / interpolation * interpolation)
 
         // Split taps into polyphase subfilters
         nt = newTaps.size / interpolation

@@ -119,4 +119,24 @@ class TestDigitalStationList {
         assertNotNull(DigitalStationList.fromDownload("""{"format":1,"version":9,"stations":[]}""".toByteArray()))
         assertThrows(java.io.IOException::class.java) { DigitalStationList.fromDownload("<html>".toByteArray()) }
     }
+
+    /** A list from the future would win against every later list and every bundled copy: refused.
+     *  Entries a station row could not hold are left out. */
+    @Test
+    fun aListThatWouldPinItselfIsRefused() {
+        val now = 1_794_827_173_000L
+        assertNull(DigitalStationList.parse("""{"format":1,"version":${Long.MAX_VALUE},"stations":[]}""".toByteArray(), now))
+        assertNull(DigitalStationList.parse("""{"format":1,"version":${now / 1000 + 3 * 86_400},"stations":[]}""".toByteArray(), now))
+        assertNotNull(DigitalStationList.parse("""{"format":1,"version":${now / 1000 + 3_600},"stations":[]}""".toByteArray(), now))
+        assertThrows(java.io.IOException::class.java) {
+            DigitalStationList.fromDownload("""{"format":1,"version":${Long.MAX_VALUE},"stations":[]}""".toByteArray(), now)
+        }
+        val list = DigitalStationList.parse("""
+            {"format":1,"version":5,"stations":[
+              {"id":"ok","name":"OK","mode":"FT8","frequency":14074000,"bandwidth":3000},
+              {"id":"long","name":"${"x".repeat(5_000)}","mode":"FT8","frequency":14074000,"bandwidth":3000},
+              {"id":"neg","name":"Neg","mode":"FT8","frequency":-1,"bandwidth":3000}
+            ]}""".toByteArray(), now)!!
+        assertEquals(listOf("ok"), list.stations.map { it.id })
+    }
 }

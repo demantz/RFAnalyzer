@@ -63,7 +63,13 @@ data class TmcService(
             4 -> copy(providerName = rdsChars(event.data2, event.data3) + providerName.substring(4))
             5 -> copy(providerName = providerName.substring(0, 4) + rdsChars(event.data2, event.data3))
             // Block 3: LTN (6 bits), MGS (4 bits), SID (6 bits) of the other network; block 4: its PI.
-            9 -> copy(otherNetworks = otherNetworks + ("%04X".format(Locale.US, event.data3) to (event.data2 and 0x3F)))
+            9 -> {
+                val pi = "%04X".format(Locale.US, event.data3)
+                // Bounded like RdsStation.otherNetworks: the first announced makes room.
+                val kept = if (pi in otherNetworks || otherNetworks.size < MAX_RDS_OTHER_NETWORKS) otherNetworks
+                else otherNetworks.entries.drop(1).associate { it.key to it.value }
+                copy(otherNetworks = kept + (pi to (event.data2 and 0x3F)))
+            }
             else -> this
         }
         else -> this
@@ -138,12 +144,17 @@ data class RdsStation(
         is RdsEvent.ProgramService -> copy(programService = event.name)
         is RdsEvent.RadioText -> copy(radioText = event.text)
         is RdsEvent.ClockTime -> copy(clockTime = event)
-        is RdsEvent.AlternativeFrequencies -> copy(alternativeFrequencies = event.list, alternativeFrequenciesComplete = event.complete)
+        is RdsEvent.AlternativeFrequencies -> copy(alternativeFrequencies = event.list.take(MAX_RDS_AF_LIST), alternativeFrequenciesComplete = event.complete)
         // Replaced in place, so the list keeps the order the neighbours were first announced in.
-        is RdsEvent.Eon -> copy(
-            otherNetworks = if (otherNetworks.any { it.pi == event.pi }) otherNetworks.map { if (it.pi == event.pi) event else it }
-            else otherNetworks + event,
-        )
+        // Bounded: every new PI an EON group names would otherwise add an entry for good, until the
+        // station's row no longer fits a database cursor; the first announced makes room.
+        is RdsEvent.Eon -> {
+            val eon = event.copy(alternativeFrequencies = event.alternativeFrequencies.take(MAX_RDS_AF_LIST))
+            copy(
+                otherNetworks = if (otherNetworks.any { it.pi == eon.pi }) otherNetworks.map { if (it.pi == eon.pi) eon else it }
+                else otherNetworks.takeLast(MAX_RDS_OTHER_NETWORKS - 1) + eon,
+            )
+        }
         is RdsEvent.AidAnnouncement -> copy(odaApplications = odaApplications + ("${event.applicationGroup}${if (event.groupTypeA) "A" else "B"}" to event.aid))
         is RdsEvent.AidVariant0, is RdsEvent.AidVariant1, is RdsEvent.TmcTuningInfo ->
             copy(tmcService = (tmcService ?: TmcService()).withEvent(event))
@@ -162,10 +173,17 @@ data class RdsStation(
         pty = eon.pty ?: pty,
         trafficAnnouncement = eon.ta ?: trafficAnnouncement,
         trafficProgram = eon.tp ?: trafficProgram,
-        alternativeFrequencies = eon.alternativeFrequencies.ifEmpty { alternativeFrequencies },
+        alternativeFrequencies = eon.alternativeFrequencies.take(MAX_RDS_AF_LIST).ifEmpty { alternativeFrequencies },
         alternativeFrequenciesComplete = if (eon.alternativeFrequencies.isNotEmpty()) eon.afComplete else alternativeFrequenciesComplete,
     )
 }
+
+/** Other networks one station keeps (EON neighbours, TMC networks). Real stations announce a dozen
+ *  or two; every PI named is otherwise kept for good. */
+internal const val MAX_RDS_OTHER_NETWORKS = 64
+
+/** Frequencies one AF list keeps: method A lists at most 25, method B lists rarely more. */
+internal const val MAX_RDS_AF_LIST = 64
 
 /** No own group for this long means the receiver is no longer on the station (tuned away, or
  *  stopped). Groups arrive about 11 times a second, so this only has to ride out a fade and the

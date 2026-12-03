@@ -19,7 +19,6 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.navigation.NavController
 import androidx.navigation.compose.rememberNavController
-import androidx.core.net.toUri
 
 /**
  * <h1>RF Analyzer - Manual Screen</h1>
@@ -32,6 +31,9 @@ import androidx.core.net.toUri
  * License: http://www.gnu.org/licenses/gpl.html GPL version 2 or higher
  */
 
+
+/** Links the manual opens outside the app, in the browser or mail app. */
+private val EXTERNAL_LINK_SCHEMES = setOf("http", "https", "mailto")
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,19 +79,23 @@ fun ManualScreen(navController: NavController, subUrl: String = "index.html") {
                 WebView(context).apply {
                     webViewRef = this
                     settings.javaScriptEnabled = true
-                    settings.allowFileAccess = true
+                    // The manual is an asset (file:///android_asset/ works without file access);
+                    // nothing else of the device's files is the WebView's business.
+                    settings.allowFileAccess = false
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                            val url = request?.url.toString()
-                            return if (url.startsWith("file:///")) {
-                                view?.loadUrl(url)
-                                currentUrl = url // Save last visited page
-                                true
-                            } else {
+                            val uri = request?.url ?: return true
+                            val url = uri.toString()
+                            when {
+                                url.startsWith(BASE_URL) -> {
+                                    view?.loadUrl(url)
+                                    currentUrl = url // Save last visited page
+                                }
                                 // Open external links in system browser
-                                context.startExternalActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
-                                true
+                                uri.scheme in EXTERNAL_LINK_SCHEMES -> context.startExternalActivity(Intent(Intent.ACTION_VIEW, uri))
+                                // anything else (another file, an intent: or javascript: link) is not followed
                             }
+                            return true
                         }
                     }
                     loadUrl(currentUrl)

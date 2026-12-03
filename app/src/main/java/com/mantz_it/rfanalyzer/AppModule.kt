@@ -9,6 +9,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
+import com.mantz_it.rfanalyzer.database.RepairOversizedRows
 import com.mantz_it.rfanalyzer.database.AppDatabase
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.database.PrivateSettings
@@ -84,6 +85,9 @@ object AppModule {
             AppDatabase::class.java,
             dbName
         )
+        // Rows too large to read back (an import before StorableLimits) would fail every read of
+        // their table - the start screen's among them.
+        .addCallback(RepairOversizedRows)
         .build()
     }
 

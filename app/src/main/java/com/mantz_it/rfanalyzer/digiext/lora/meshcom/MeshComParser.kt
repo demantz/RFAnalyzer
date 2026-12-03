@@ -139,8 +139,9 @@ object MeshComParser {
         }
     }
 
-    // DDMM.mm N|S, symbol table, DDDMM.mm E|W, symbol code, the rest
-    private val POSITION = Regex("""(\d{2})(\d{2}\.\d{2})([NS])(.)(\d{3})(\d{2}\.\d{2})([EW])(.)(.*)""", RegexOption.DOT_MATCHES_ALL)
+    // DDMM.mm N|S, symbol table, DDDMM.mm E|W, symbol code, the rest. Symbol table and code are
+    // printable ASCII, as in APRS - and a Char could not hold more than half of anything else.
+    private val POSITION = Regex("""(\d{2})(\d{2}\.\d{2})([NS])([!-~])(\d{3})(\d{2}\.\d{2})([EW])([!-~])(.*)""", RegexOption.DOT_MATCHES_ALL)
     private val TAG_START = Regex("""/([A-Z])=|/N[1-9]""")
     private val TAG = Regex("""/([A-Z])=([^/]*)|/N(\d{1,2})""")
 

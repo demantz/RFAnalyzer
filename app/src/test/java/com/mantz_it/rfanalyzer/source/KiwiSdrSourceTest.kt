@@ -7,6 +7,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito
@@ -235,6 +236,75 @@ class KiwiSdrSourceTest {
         source.close()
 
         assertTrue("server never observed a client close frame", server.clientCloseObserved.await(3, TimeUnit.SECONDS))
+    }
+
+    /** No per-message compression is offered, and a server compressing anyway fails the
+     *  connection: OkHttp would inflate a message without an output limit. */
+    @Test
+    fun compressionIsNeverNegotiated() {
+        val server = newServer().apply { acceptDeflate = true }
+        val source = newSource(port = server.port)
+        val callback = RecordingCallback()
+        assertTrue(source.open(mockContext(), callback))
+        assertTrue(server.awaitConnected())
+        assertTrue(server.awaitCommand("SET auth"))
+        assertNull(server.requestHeaders["sec-websocket-extensions"])
+        // "MSG" deflated (raw DEFLATE, as permessage-deflate sends it)
+        val deflater = java.util.zip.Deflater(java.util.zip.Deflater.DEFAULT_COMPRESSION, true)
+        deflater.setInput("MSG sample_rate=12000".toByteArray()); deflater.finish()
+        val out = ByteArray(64); val n = deflater.deflate(out)
+        server.sendCompressedBinary(out.copyOf(n))
+        assertTrue("a compressed frame must fail the connection", callback.errorLatch.await(5, TimeUnit.SECONDS))
+        assertFalse(callback.readyLatch.await(200, TimeUnit.MILLISECONDS))
+    }
+
+    /** The first IQ frame sizes every buffer down the pipeline: one far larger than a real
+     *  receiver's ends the session instead of allocating some 60 times its size. */
+    @Test
+    fun anOversizedFirstIqFrameEndsTheSession() {
+        val server = newServer()
+        val source = newSource(port = server.port)
+        val callback = RecordingCallback()
+        assertTrue(source.open(mockContext(), callback))
+        assertTrue(server.awaitConnected())
+        assertTrue(server.awaitCommand("SET auth"))
+        server.sendText("MSG sample_rate=12000")
+        server.sendSndIqFrame(seq = 1, samples = List(100_000) { 1 to 1 })
+        assertTrue(callback.errorLatch.await(5, TimeUnit.SECONDS))
+        assertFalse(callback.readyLatch.await(200, TimeUnit.MILLISECONDS))
+    }
+
+    /** A sample rate the pipeline cannot use (negative, NaN, absurd) ends the session; once
+     *  streaming, a new one is ignored. A bandwidth that is no frequency is ignored. */
+    @Test
+    fun implausibleStreamParametersAreRefused() {
+        for (rate in listOf("-12000", "NaN", "Infinity", "1e10")) {
+            val server = newServer()
+            val source = newSource(port = server.port)
+            val callback = RecordingCallback()
+            assertTrue(source.open(mockContext(), callback))
+            assertTrue(server.awaitConnected())
+            assertTrue(server.awaitCommand("SET auth"))
+            server.sendText("MSG sample_rate=$rate")
+            assertTrue("sample_rate=$rate", callback.errorLatch.await(5, TimeUnit.SECONDS))
+            assertFalse(server.receivedCommands.any { it.startsWith("SET mod") })
+        }
+
+        val server = newServer()
+        val source = newSource(port = server.port)
+        val callback = RecordingCallback()
+        assertTrue(source.open(mockContext(), callback))
+        assertTrue(server.awaitConnected())
+        assertTrue(server.awaitCommand("SET auth"))
+        server.sendText("MSG bandwidth=-1")
+        server.sendText("MSG sample_rate=12000")
+        server.sendSndIqFrame(seq = 1, samples = listOf(1000 to -1000))
+        assertTrue(callback.readyLatch.await(5, TimeUnit.SECONDS))
+        server.sendText("MSG sample_rate=-12000")
+        Thread.sleep(300)
+        assertEquals(KiwiSdrSource.MAX_FREQUENCY, source.maxFrequency)
+        assertEquals(12000, source.sampleRate)
+        assertEquals(0, callback.errorCount.get())
     }
 
     @Test

@@ -244,4 +244,15 @@ class TrackedObjectDaoTest {
         sessionDao.deleteEnded()
         assertNull(sessionDao.getMostRecent())
     }
+
+    /** The writer's object eviction: of one kind, those heard longest ago beyond the limit go;
+     *  another kind of the same mode is untouched. */
+    @Test
+    fun evictionRemovesTheObjectsHeardLongestAgo() = runBlocking {
+        dao.upsertAll((1..10).map { node("n$it", lastSeenMs = 1_000L + it) } + node("lorawan", kind = ObjectKind.LORAWAN_DEVICE, lastSeenMs = 1))
+        assertNull(dao.findEvictionCutoff(DigitalMode.LORA, ObjectKind.MESHCORE_NODE, 10))
+        val cutoff = dao.findEvictionCutoff(DigitalMode.LORA, ObjectKind.MESHCORE_NODE, 7)!!
+        assertEquals(3, dao.deleteHeardUntil(DigitalMode.LORA, ObjectKind.MESHCORE_NODE, cutoff))
+        assertEquals((4..10).map { "n$it" }.toSet() + "lorawan", dao.query(ObjectQuery(DigitalMode.LORA).toSql()).map { it.objectKey }.toSet())
+    }
 }

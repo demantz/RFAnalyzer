@@ -167,8 +167,10 @@ class AppStateRepository @Inject constructor(
     val sourceSampleRates = SourceType.entries.associateWith { type -> Setting("sourceSampleRate_${type.name}", type.defaultSupportedSampleRates.first(), scope, dataStore) }
     val sourceSampleRate = DerivedEnumState(sourceType, sourceSampleRates)
     val sourceAutomaticSampleRateAdjustment = Setting("sourceAutomaticSampleRateAdjustment", true, scope, dataStore)
-    val sourceSignalStartFrequency = DerivedState(sourceFrequency, sourceSampleRate) { sourceFrequency.value - sourceSampleRate.value/2 }
-    val sourceSignalEndFrequency = DerivedState(sourceFrequency, sourceSampleRate) { sourceFrequency.value + sourceSampleRate.value/2 }
+    // abs(): a negative rate stored by an earlier version would invert the range, and every
+    // coerceIn into it throws.
+    val sourceSignalStartFrequency = DerivedState(sourceFrequency, sourceSampleRate) { sourceFrequency.value - abs(sourceSampleRate.value)/2 }
+    val sourceSignalEndFrequency = DerivedState(sourceFrequency, sourceSampleRate) { sourceFrequency.value + abs(sourceSampleRate.value)/2 }
     val sourceMinimumPossibleSignalFrequency = DerivedState(sourceAutomaticSampleRateAdjustment, sourceMinimumFrequency, sourceSupportedSampleRates) {
         val sampleRate = if (sourceAutomaticSampleRateAdjustment.value) sourceSupportedSampleRates.value.lastOrNull() ?: sourceSampleRate.value else sourceSampleRate.value
         sourceMinimumFrequency.value - sampleRate/2
@@ -233,6 +235,8 @@ class AppStateRepository @Inject constructor(
     val kiwiSdrPort = Setting("kiwiSdrPort", KiwiSdrSource.DEFAULT_PORT, scope, dataStore)
     val kiwiSdrPassword = Setting("kiwiSdrPassword", "", scope, privateDataStore)
     val kiwiSdrUseTls = Setting("kiwiSdrUseTls", false, scope, dataStore)
+    // 2.3beta1 cached the public list here; now in a cache file
+    // (KiwiSdrPublicListRepository), and these are emptied on first use.
     val kiwiSdrPublicListCacheJson = Setting("kiwiSdrPublicListCacheJson", "", scope, dataStore)
     val kiwiSdrPublicListCacheTimestamp = Setting("kiwiSdrPublicListCacheTimestamp", 0L, scope, dataStore)
     val filesourceUri = MutableState("")
@@ -328,8 +332,8 @@ class AppStateRepository @Inject constructor(
     private fun <T> overlayValue(field: (TemporaryParameters) -> T?): T? =
         stationOverlay.value?.takeIf { it.mode == demodulationMode.value }?.let { field(it.params) }
 
-    private fun <T> overlaid(setting: MutableState<T>, field: (TemporaryParameters) -> T?) =
-        DerivedState(setting, stationOverlay, demodulationMode) { overlayValue(field) ?: setting.value }
+    private fun <T> overlaid(setting: MutableState<T>, valid: (T) -> T = { it }, field: (TemporaryParameters) -> T?) =
+        DerivedState(setting, stationOverlay, demodulationMode) { valid(overlayValue(field) ?: setting.value) }
 
     /** The squelch exists for the analog modes only: a digital mode's decoder finds the signal by
      *  itself, so a bookmark's squelch on a digital station is ignored. */
@@ -337,13 +341,15 @@ class AppStateRepository @Inject constructor(
         !demodulationMode.value.isDigitalExtension && (overlayValue { it.squelchEnabled } ?: squelchEnabled.value)
     }
     val effectiveSquelchMargin = overlaid(squelchMargin) { it.squelchMarginDb }
-    val effectiveRttyBaudRate = overlaid(rttyBaudRate) { it.rttyBaudRate }
-    val effectiveRttyFrequencyShift = overlaid(rttyFrequencyShift) { it.rttyFrequencyShift }
+    // The digital parameters are held to DemodulationSteps whatever set them (a bookmark, an import,
+    // the station list, a restored setting): the extension's decoders get only values they support.
+    val effectiveRttyBaudRate = overlaid(rttyBaudRate, { DemodulationSteps.stepOf(it, DemodulationSteps.RTTY_BAUD_RATES) }) { it.rttyBaudRate }
+    val effectiveRttyFrequencyShift = overlaid(rttyFrequencyShift, { DemodulationSteps.stepOf(it, DemodulationSteps.RTTY_FREQUENCY_SHIFTS) }) { it.rttyFrequencyShift }
     val effectiveRttyPolarity = overlaid(rttyPolarity) { it.rttyPolarity }
-    val effectivePocsagBaudRate = overlaid(pocsagBaudRate) { it.pocsagBaudRate }
-    val effectivePsk31BaudRate = overlaid(psk31BaudRate) { it.psk31BaudRate }
-    val effectiveR09BaudRate = overlaid(r09BaudRate) { it.r09BaudRate }
-    val effectiveLoraSpreadingFactors = overlaid(loraSpreadingFactors) { it.loraSpreadingFactors }
+    val effectivePocsagBaudRate = overlaid(pocsagBaudRate, { DemodulationSteps.stepOf(it, DemodulationSteps.POCSAG_BAUD_RATES) }) { it.pocsagBaudRate }
+    val effectivePsk31BaudRate = overlaid(psk31BaudRate, { DemodulationSteps.stepOf(it, DemodulationSteps.PSK31_BAUD_RATES) }) { it.psk31BaudRate }
+    val effectiveR09BaudRate = overlaid(r09BaudRate, { DemodulationSteps.stepOf(it, DemodulationSteps.R09_BAUD_RATES) }) { it.r09BaudRate }
+    val effectiveLoraSpreadingFactors = overlaid(loraSpreadingFactors, { it and DemodulationSteps.LORA_SPREADING_FACTOR_BITS }) { it.loraSpreadingFactors }
     val effectiveLoraIqMode = overlaid(loraIqMode) { it.loraIqMode }
 
     /** A hand edit of an overlaid parameter: it is the user's setting now, no longer the station's. */
@@ -404,7 +410,8 @@ class AppStateRepository @Inject constructor(
     val bookmarkManagerScreenPage = MutableState(StationsPage.BOOKMARKLISTS)
     val displayDefaultImportDialog = Setting("showDefaultBandImportDialog", true, scope, dataStore)
     /** "version|area" of the digital station list's rows (StationRepository.applyDigitalStationList). */
-    val digitalStationListApplied = Setting("digitalStationListApplied", "", scope, dataStore)
+    // private: holds the country ("<version>|R1:DE"); after a restore the rows are simply rewritten
+    val digitalStationListApplied = Setting("digitalStationListApplied", "", scope, privateDataStore)
     val displayBookmarkTutorial = Setting("showBookmarkTutorial", true, scope, dataStore)
     val displayedLegacyImportDialog = Setting("displayedLegacyImportDialog", false, scope, dataStore)
     val onlineStationDownloadState = EnumMap(OnlineStationProvider.entries.associateWith { MutableState<DownloadState>(DownloadState.Idle) })
@@ -556,6 +563,8 @@ class AppStateRepository @Inject constructor(
         data class RecordingFinished(val recording: Recording): AnalyzerEvent()
         data class SourceFailure(val message: String): AnalyzerEvent()
         data class IQSourceInformation(val message: String): AnalyzerEvent()
+        /** The analyzer stopped right at its start: not enough memory for the settings. */
+        data object OutOfMemory: AnalyzerEvent()
     }
     fun emitAnalyzerEvent(event: AnalyzerEvent){ scope.launch { _analyzerEvents.emit(event) } }
 
@@ -638,6 +647,16 @@ class AppStateRepository @Inject constructor(
                     }
                 }
                 currentSourceType = newSourceType
+            }
+            // A file source selected before its file (above: no band yet, viewport 0) gets the
+            // file's band as soon as its rate is set. Here, synchronously: AnalyzerSurface sees only
+            // the StateFlow, which conflates 1 MSps (an RTL-SDR) -> 0 -> 1 MSps (its recording,
+            // played from the list) into no change, and the viewport stayed 0.
+            sourceSampleRate.addOnChangedListener { newRate ->
+                if (newRate > 0 && viewportSampleRate.value <= 0) {
+                    viewportFrequency.set(sourceFrequency.value)
+                    viewportSampleRate.set(newRate)
+                }
             }
         }
     }

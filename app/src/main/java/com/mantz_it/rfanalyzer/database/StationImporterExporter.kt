@@ -9,8 +9,12 @@ import kotlinx.coroutines.withContext
 import android.graphics.Color
 import android.net.Uri
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import androidx.room.useWriterConnection
+import androidx.room.immediateTransaction
 import androidx.core.net.toUri
 import com.mantz_it.rfanalyzer.BuildConfig
+import com.mantz_it.rfanalyzer.network.readBytesLimited
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.first
@@ -129,10 +133,13 @@ data class ParsedImport(
 @Singleton
 class StationImporterExporter @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val stationRepository: StationRepository
+    private val stationRepository: StationRepository,
+    private val db: AppDatabase,
 ) {
     companion object {
         private const val TAG = "StationImporterExporter"
+        /** Bookmark files are kilobytes to a few megabytes (EiBi as a bookmark list: ~2 MB). */
+        private const val MAX_IMPORT_FILE_BYTES = 32 * 1024 * 1024
     }
     private val json = Json { prettyPrint = true; encodeDefaults = true; explicitNulls = false; ignoreUnknownKeys = true }
 
@@ -211,6 +218,11 @@ class StationImporterExporter @Inject constructor(
             return ParsedImport(ParseStatus.FILE_READ_ERROR, ImportFormat.UNKNOWN, ParsedData(emptyList(), emptyList(), emptyList()), errorMessage = "Failed to read file content.")
         }
 
+        // Parsed off the main thread: a large file takes its time whatever the format.
+        return withContext(Dispatchers.Default) { parse(uri, fileContent, forcedFormat) }
+    }
+
+    private suspend fun parse(uri: Uri, fileContent: ByteArray, forcedFormat: ImportFormat?): ParsedImport {
         if (forcedFormat != null) {
             // User has manually selected a format, try only that one.
             return when (forcedFormat) {
@@ -280,10 +292,28 @@ class StationImporterExporter @Inject constructor(
             return Pair(false, "File is not a full backup of a bookmark database.")
         }
 
-        // clear database before restore
-        stationRepository.deleteAllBookmarkStationsBandsAndLists()
-        return importParsedData(parsedResult, ImportOption.IMPORT_AS_IS)
+        // Clear and import in one transaction: a restore that fails half-way (a row SQLite refuses,
+        // the process ending) leaves the bookmarks as they were instead of deleted and half-imported.
+        return try {
+            db.useWriterConnection { connection ->
+                connection.immediateTransaction {
+                    stationRepository.deleteAllBookmarkStationsBandsAndLists()
+                    importParsedData(parsedResult, ImportOption.IMPORT_AS_IS).also { result ->
+                        if (!result.first) throw RestoreFailed(result.second) // rolls the deletion back
+                    }
+                }
+            }
+        } catch (e: RestoreFailed) {
+            Pair(false, e.message ?: "Restore failed.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "importAndRestore: failed, nothing changed", e)
+            Pair(false, "Restore failed: ${e.message}")
+        }
     }
+
+    private class RestoreFailed(message: String) : Exception(message)
 
     private suspend fun processParsedData(parsedImport: ParsedImport, option: ImportOption, targetStationBookmarkListId: Long?, targetBandBookmarkListId: Long?, prefix: String): Pair<Boolean, String> {
         val (parsedBookmarkLists, parsedStations, parsedBands) = parsedImport.data
@@ -322,7 +352,7 @@ class StationImporterExporter @Inject constructor(
         if (option == ImportOption.IMPORT_AS_IS || option == ImportOption.IMPORT_WITH_PREFIX) {
             for (parsedBookmarkList in parsedBookmarkLists) {
                 val newBookmarkListName = if (option == ImportOption.IMPORT_WITH_PREFIX) prefix + parsedBookmarkList.name else parsedBookmarkList.name
-                val existing = stationRepository.findBookmarkListByName(newBookmarkListName, type = parsedBookmarkList.type).first()
+                val existing = stationRepository.findBookmarkListByNameNow(newBookmarkListName, type = parsedBookmarkList.type)
                 val newId = existing?.id ?: stationRepository.insertBookmarkList(
                     parsedBookmarkList.copy(id = 0, name = newBookmarkListName)
                 )
@@ -342,6 +372,7 @@ class StationImporterExporter @Inject constructor(
             val stationToInsert = station.copy(
                 id = 0,
                 bookmarkListId = finalBookmarkListId,
+                schedule = station.schedule?.withValidTimes(),
                 createdAt = System.currentTimeMillis(),
                 updatedAt = System.currentTimeMillis(),
                 source = SourceProvider.BOOKMARK
@@ -526,12 +557,8 @@ class StationImporterExporter @Inject constructor(
     private suspend fun parseFromSdrSharp(rawContent: ByteArray): ParsedImport {
         return try {
             val content = rawContent.toString(Charsets.UTF_8)
-            val stationEntryRegex = "<MemoryEntry>(.*?)</MemoryEntry>".toRegex(RegexOption.DOT_MATCHES_ALL)
-            val bandEntryRegex = "<RangeEntry (.*?)</RangeEntry>".toRegex(RegexOption.DOT_MATCHES_ALL)
-            val stationTagRegex = "<([A-Za-z0-9]+)>(.*?)</\\1>".toRegex()
-            val bandTagRegex = "([A-Za-z]+)=\"(.*?)\"".toRegex()
-            val stationEntries = stationEntryRegex.findAll(content).map { it.groupValues[1] }.toList()
-            val bandEntries = bandEntryRegex.findAll(content).map { it.groupValues[1] }.toList()
+            val stationEntries = SdrSharpXml.entries(content, "<MemoryEntry>", "</MemoryEntry>")
+            val bandEntries = SdrSharpXml.entries(content, "<RangeEntry ", "</RangeEntry>")
             if (stationEntries.isEmpty() && bandEntries.isEmpty())
                 return ParsedImport(ParseStatus.WRONG_FORMAT, ImportFormat.SDRSHARP, ParsedData(emptyList(), emptyList(), emptyList()), errorMessage = "Content does not appear to be an SDR# bookmarks XML file.")
 
@@ -542,7 +569,7 @@ class StationImporterExporter @Inject constructor(
             var tempCatId = 1L
 
             for (entry in stationEntries) {
-                val map = stationTagRegex.findAll(entry).associate { it.groupValues[1] to it.groupValues[2].trim() }
+                val map = SdrSharpXml.fields(entry)
                 val groupName = map["GroupName"] ?: "SDR# Stations"
 
                 val currentCatId = groupNameToId.getOrPut(groupName) {
@@ -591,7 +618,7 @@ class StationImporterExporter @Inject constructor(
             if (bandEntries.isNotEmpty())
                 bookmarkLists.add(bandList)
             for(entry in bandEntries) {
-                val map = bandTagRegex.findAll(entry).associate { it.groupValues[1] to it.groupValues[2].trim() }
+                val map = SdrSharpXml.attributes(entry.substringBefore('>'))
                 val name = entry.substringAfter(">", "Unnamed")
                 bands.add(Band(
                     id = 0,
@@ -634,7 +661,7 @@ class StationImporterExporter @Inject constructor(
 
     private fun readFile(uri: Uri): ByteArray? {
         return try {
-            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            context.contentResolver.openInputStream(uri)?.use { it.readBytesLimited(MAX_IMPORT_FILE_BYTES) }
         } catch (e: Exception) {
             Log.e(TAG, "readFile: Exception reading file: ${e.message}", e)
             null

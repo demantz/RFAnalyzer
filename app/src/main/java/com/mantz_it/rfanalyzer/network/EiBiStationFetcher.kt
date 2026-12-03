@@ -33,6 +33,8 @@ object EiBiStationFetcher {
     /** Connect and read timeout, so a stalled server can't hold the update (and block every
      *  retry as "already running"). */
     private const val TIMEOUT_MS = 15_000
+    /** The EiBi schedule is about 2 MB; anything much larger is not it. */
+    private const val MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 
     suspend fun fetchStations(url: String, oldStations: List<Station>): List<Station> = withContext(Dispatchers.IO) {
         val url = URL(url)
@@ -42,7 +44,7 @@ object EiBiStationFetcher {
         connection.readTimeout = TIMEOUT_MS
         connection.requestMethod = "GET"
         connection.connect()
-        val lines = connection.inputStream.bufferedReader().readLines()
+        val lines = connection.inputStream.readTextLimited(MAX_RESPONSE_BYTES).lines()
         val now = System.currentTimeMillis()
         Log.d(TAG, "fetchStations: Received ${lines.size} lines.")
 
@@ -59,7 +61,7 @@ object EiBiStationFetcher {
                     endTimeUtc = endUtc ?: "2400",
                     days = weekdays,
                     remarks = remarks
-                )
+                ).withValidTimes()
                 val ituCode = parts[3]
                 val foreignItuCode = if (parts[7].startsWith("/")) parts[7].substring(1).substringBefore("-") else null
                 val transmitterSiteCode = if (foreignItuCode == null) parts[7] else parts[7].substringAfter("-", "")

@@ -4,10 +4,10 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import androidx.core.content.IntentCompat
 import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
-import android.os.Build
 import android.os.Handler
 import android.util.Log
 import android.widget.Toast
@@ -67,14 +67,13 @@ enum class UsbSdrType(val displayName: String, val ids: Set<Pair<Int, Int>>) {
         fun findAttached(usbManager: UsbManager): List<Pair<UsbDevice, UsbSdrType>> =
             usbManager.deviceList.values.mapNotNull { device -> of(device)?.let { Pair(device, it) } }
 
-        fun deviceFromIntent(intent: Intent): UsbDevice? =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-            } else {
-                // else branch necessary as long as minSdk is < 33 (tiramisu)
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-            }
+        /** The intent's USB device, or null - also for another object under its key, or extras
+         *  that cannot be read (an exported activity takes intents from any app). */
+        fun deviceFromIntent(intent: Intent): UsbDevice? = try {
+            IntentCompat.getParcelableExtra(intent, UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } catch (e: RuntimeException) {
+            null
+        }
     }
 }
 

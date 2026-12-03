@@ -3,6 +3,7 @@ package com.mantz_it.rfanalyzer.digiext.ax25
 import com.mantz_it.rfanalyzer.digiext.db.ObjectFamily
 import com.mantz_it.rfanalyzer.digiext.db.ObjectKind
 import com.mantz_it.rfanalyzer.digiext.db.ObjectStore
+import com.mantz_it.rfanalyzer.digiext.db.takeWhole
 import kotlinx.serialization.Serializable
 
 /**
@@ -71,7 +72,7 @@ internal suspend fun applyPacketFrame(stations: ObjectStore<PacketStation>, fram
             is Ax25Content.MailBeacon -> st = st.copy(mailFor = c.callsigns)
             is Ax25Content.BulletinList -> st = st.copy(bulletins = st.bulletins + c.entries.size, lastBulletin = c.entries.last())
             is Ax25Content.NetRomNodes -> st = st.copy(nodeAlias = c.alias, routes = c.routes.size)
-            is Ax25Content.Text -> if (type?.isUi != false) st = st.copy(beacon = c.text.take(BEACON_CHARS))
+            is Ax25Content.Text -> if (type?.isUi != false) st = st.copy(beacon = c.text.takeWhole(BEACON_CHARS))
             null -> {}
         }
         if (connected) st = st.copy(peers = (listOf(destination!!) + st.peers).distinct().take(MAX_PEERS))

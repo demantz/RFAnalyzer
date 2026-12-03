@@ -1461,21 +1461,33 @@ int rtlsdr_check_dongle_model(void *dev, char *manufact_check, char *product_che
 #define RTLSDR_ANDROID_EEPROM_SIZE 256
 #define RTLSDR_ANDROID_STR_OFFSET 0x09
 
-static int rtlsdr_android_get_string_descriptor(int pos, const uint8_t *data, char *str)
+/* Reads the string descriptor at data[pos] (USB layout: length, type 0x03, UTF-16LE text; the
+ * low byte of each unit is taken) into str. Every byte comes from the device's EEPROM, so the
+ * descriptor is read within the size bytes of data and str is filled to at most str_size - 1
+ * characters. Returns the position after the descriptor, or -1 (str empty) for none. */
+static int rtlsdr_android_get_string_descriptor(int pos, const uint8_t *data, int size, char *str, int str_size)
 {
 	int len, i, j = 0;
 
+	str[0] = 0x00;
+	if (pos < 0 || pos + 1 >= size)
+		return -1;
+
 	len = data[pos];
 
-	if (data[pos + 1] != 0x03)
+	if (data[pos + 1] != 0x03) {
 		fprintf(stderr, "Error: invalid string descriptor in EEPROM!\n");
+		return -1;
+	}
+	if (len > size - pos)
+		len = size - pos;
 
-	for (i = 2; i < len; i += 2)
+	for (i = 2; i + 1 < len && j < str_size - 1; i += 2)
 		str[j++] = (char)data[pos + i];
 
 	str[j] = 0x00;
 
-	return pos + i;
+	return pos + len;
 }
 
 static void rtlsdr_android_read_usb_strings_from_eeprom(rtlsdr_dev_t *dev)
@@ -1491,8 +1503,9 @@ static void rtlsdr_android_read_usb_strings_from_eeprom(rtlsdr_dev_t *dev)
 		return;
 	}
 
-	pos = rtlsdr_android_get_string_descriptor(RTLSDR_ANDROID_STR_OFFSET, buf, dev->manufact);
-	rtlsdr_android_get_string_descriptor(pos, buf, dev->product);
+	pos = rtlsdr_android_get_string_descriptor(RTLSDR_ANDROID_STR_OFFSET, buf, sizeof(buf), dev->manufact, sizeof(dev->manufact));
+	if (pos > 0)
+		rtlsdr_android_get_string_descriptor(pos, buf, sizeof(buf), dev->product, sizeof(dev->product));
 }
 // dmantz: RF Analyzer helper end ------
 

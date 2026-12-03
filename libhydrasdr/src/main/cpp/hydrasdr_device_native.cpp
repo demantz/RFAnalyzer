@@ -47,6 +47,16 @@ static SampleHandoff g_handoff;
 // Scheduler shutdown, service stop), and two concurrent stops would both join the driver's threads.
 static std::mutex g_stateMutex;
 
+// The device's bytes as a Java string: printable ASCII only, anything else as '?'. A device may
+// send any bytes, and invalid modified UTF-8 aborts the process under CheckJNI (debuggable builds).
+static jstring printable_string(JNIEnv* env, char* s) {
+    for (char* p = s; *p; ++p) {
+        auto c = static_cast<unsigned char>(*p);
+        if (c < 0x20 || c > 0x7E) *p = '?';
+    }
+    return env->NewStringUTF(s);
+}
+
 // ============================================================
 // JNI: Cache JavaVM
 // ============================================================
@@ -108,13 +118,14 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeVersionStringRead(
         return nullptr;
     }
 
-    char version[128];
+    char version[128] = {};
     int result = hydrasdr_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version));
     if (result != HYDRASDR_SUCCESS) {
         LOGE("Failed to read version string, error: %d", result);
         return nullptr;
     }
-    return env->NewStringUTF(version);
+    version[sizeof(version) - 1] = 0;
+    return printable_string(env, version);
 }
 
 

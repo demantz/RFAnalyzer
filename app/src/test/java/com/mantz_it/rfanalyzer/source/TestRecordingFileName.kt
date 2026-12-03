@@ -69,4 +69,20 @@ class TestRecordingFileName {
         // a number too large for a Long is ignored, not thrown
         assertNull(parse("x_99999999999999999999Hz.iq").frequencyHz)
     }
+
+    /** A start time more than a day ahead stamps no packets: they would sort before everything heard. */
+    @Test
+    fun aStartTimeInTheFutureIsNotBelieved() {
+        val now = 1_794_532_908_000L // 2026-11-13 01:21:48 UTC
+        assertNull(RecordingFileName.parse("20991231-235959_433920kHz_1MSps.cu8", ZoneOffset.UTC, now).startTimeMs)
+        assertEquals(now + 3_600_000, RecordingFileName.parse("20261113-022148_433920kHz_1MSps.cu8", ZoneOffset.UTC, now).startTimeMs)
+    }
+
+    /** A number too large for its unit once wrapped around to a negative rate. */
+    @Test
+    fun aNumberThatOverflowsIsNoRate() {
+        assertNull(parse("x_9300000000000MSps.cu8").sampleRate)
+        assertNull(parse("x_99999999999999999999Sps.cu8").sampleRate)
+        assertEquals(1_500_000_000L, parse("x_1500MSps.cu8").sampleRate) // a Long; the player refuses it
+    }
 }

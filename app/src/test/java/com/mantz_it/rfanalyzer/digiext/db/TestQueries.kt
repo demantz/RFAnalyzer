@@ -109,7 +109,7 @@ class TestQueries {
             PacketQuery(DigitalMode.FT8, objectKey = "DF4IAE", bidirectional = true, newestFirst = false).toSql(limit = 50).sql,
         )
         assertEquals(
-            "SELECT * FROM tracked_objects WHERE mode = ? AND kind = ? AND lastSeenMs >= ? AND lat IS NOT NULL AND lon IS NOT NULL ORDER BY lastSeenMs DESC",
+            "SELECT * FROM tracked_objects WHERE mode = ? AND kind = ? AND lastSeenMs >= ? AND lat BETWEEN -90 AND 90 AND lon BETWEEN -180 AND 180 ORDER BY lastSeenMs DESC LIMIT 50000",
             ObjectQuery(DigitalMode.LORA, kind = ObjectKind.MESHCORE_NODE, heardSinceMs = 1, withPositionOnly = true).toSql().sql,
         )
         assertEquals(

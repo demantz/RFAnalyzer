@@ -31,6 +31,9 @@ Possible reasons are:
 - Short network stalls (up to 15 seconds) are bridged; after that the source
   stops with "Streaming stopped unexpectedly".
 - A KiwiSDR with **no free channel slots** is busy: pick another receiver.
+- A KiwiSDR that **connected but sent no IQ stream**: its owner can limit how
+  many apps (as opposed to the receiver's own web page) may use it, also to
+  none. RF Analyzer respects that: pick another receiver.
 
 ## Purchase Not Recognized
 
@@ -95,6 +98,22 @@ stops.
 of the busiest processing stage in the top right corner of the FFT (green below
 70%, yellow up to 100%, red above), and, during an overload, how much of the
 signal was dropped and where.
+
+## Not Enough Memory
+
+The waterfall's history and the sample buffers need a lot of memory, and
+Android gives each app only a part of the device's memory. If there isn't
+enough for the current settings, RF Analyzer stops the analyzer right after
+the start and shows **Not enough memory**. To use less:
+
+- With **Manual FFT Size** on, choose a smaller **FFT Size** in the
+  [Display tab](./fft.md#fft-size), or turn Manual FFT Size off: the automatic
+  size takes the device's memory into account.
+- Choose a lower **sample rate** in the Source tab.
+- Enable [Low Performance Mode](./settings.md#low-performance-mode): it keeps a
+  shorter waterfall history and uses smaller FFTs.
+- Close RF Analyzer completely (swipe it away in the recent apps) and open it
+  again.
 
 ## Poor Signal Quality / High Noise
 

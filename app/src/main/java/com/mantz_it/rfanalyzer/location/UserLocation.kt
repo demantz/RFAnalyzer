@@ -101,20 +101,21 @@ data class GeoBounds(val south: Double, val west: Double, val north: Double, val
 
 /**
  * What the maps show of the user's location: they start on [bounds] when they have nothing else to
- * show (the device fix's surroundings, the locator's square, the country, or the region), and draw
- * [square] - the locator's - as home.
+ * show (the country, or the region), and draw [square] - the locator's - as home.
  */
 data class MapHome(val bounds: GeoBounds, val square: GeoBounds? = null, val label: String? = null)
 
-/** Null if not even a region is known. [countryBounds] is the country's box (country_bounds.csv). */
+/**
+ * Null if not even a region is known. [countryBounds] is the country's box (country_bounds.csv).
+ *
+ * The maps start on the country, never on the position: the map tiles of the first view are
+ * requested from the map server, which would learn where the user is (to a tile, some 10-50 km).
+ * The country tells it no more than the IP address does; the locator's square is drawn on the
+ * device, and where the user moves the map is their own choice.
+ */
 fun UserLocation.mapHome(countryBounds: (String) -> GeoBounds?): MapHome? {
     val square = locator?.takeIf { positionMode == PositionMode.LOCATOR }?.let(::locatorBounds)
-    val bounds = when {
-        square != null -> square
-        positionMode == PositionMode.DEVICE && position != null ->
-            GeoBounds(position.latitude - 0.1, position.longitude - 0.15, position.latitude + 0.1, position.longitude + 0.15)
-        else -> countryCode?.let(countryBounds) ?: ituRegion?.let { REGION_BOUNDS.getValue(it) }
-    } ?: return null
+    val bounds = countryCode?.let(countryBounds) ?: ituRegion?.let { REGION_BOUNDS.getValue(it) } ?: return null
     return MapHome(bounds, square, square?.let { locator })
 }
 

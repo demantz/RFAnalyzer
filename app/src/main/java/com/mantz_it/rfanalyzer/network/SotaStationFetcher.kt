@@ -31,6 +31,8 @@ object SotaStationFetcher {
     /** Connect and read timeout, so a stalled server can't hold the update (and block every
      *  retry as "already running"). */
     private const val TIMEOUT_MS = 15_000
+    /** The spot list is some hundred kilobytes. */
+    private const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
     private var _summitMap: Map<String, Triple<Double, Double, String>>? = null   // summitId -> (lat, lon, countrycode)
     private suspend fun loadSummitMapFromAssets(context: Context) {
@@ -70,7 +72,7 @@ object SotaStationFetcher {
         connection.connectTimeout = TIMEOUT_MS
         connection.readTimeout = TIMEOUT_MS
         connection.requestMethod = "GET"
-        val data = connection.inputStream.bufferedReader().readText()
+        val data = connection.inputStream.readTextLimited(MAX_RESPONSE_BYTES)
         val jsonArray = JSONArray(data)
         val now = System.currentTimeMillis()
         Log.d(TAG, "fetchStations: Received ${jsonArray.length()} objects.")

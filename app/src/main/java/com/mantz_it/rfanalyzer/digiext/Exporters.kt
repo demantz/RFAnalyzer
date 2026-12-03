@@ -8,9 +8,11 @@ import java.time.Instant
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
@@ -33,6 +35,9 @@ import java.util.Locale
 internal val packetExportJson = Json {
     prettyPrint = true
     encodeDefaults = true
+    // Stored values may be non-finite (see storageJson); they are encoded to a tree first and
+    // written as null there (exportable), so the exported text is plain JSON.
+    allowSpecialFloatingPointValues = true
 }
 
 /** One packet in the export envelope. */
@@ -51,17 +56,17 @@ private fun StoredPacket<*, *>.toExportElement(): JsonObject {
         put("frequencyHz", frequencyHz)
         objectKey?.takeIf { it.isNotEmpty() }?.let { put("objectKey", it) }
         raw?.let { put("raw", it.toHex()) }
-        phy?.let { put("phy", it.hexBytes()) }
-        put("data", data.hexBytes())
+        phy?.let { put("phy", it.exportable()) }
+        put("data", data.exportable())
     }
 }
 
 /**
  * One tracked object in the export envelope: its mode and kind, key and bookkeeping (times as ISO 8601) and
- * its kind's state - with byte arrays as hex, see [hexBytes].
+ * its kind's state - with byte arrays as hex, see [exportable].
  */
 internal fun <S : Any> TrackedObject<S>.toExportJson(family: ObjectFamily<S>): String =
-    packetExportJson.encodeToString(JsonObject.serializer(), buildJsonObject {
+    packetExportJson.encodeToString(JsonElement.serializer(), buildJsonObject {
         put("mode", kind.mode.name)
         put("kind", kind.name)
         put("objectKey", key)
@@ -72,20 +77,22 @@ internal fun <S : Any> TrackedObject<S>.toExportJson(family: ObjectFamily<S>): S
         put("frequencyHz", frequencyHz)
         put("lat", lat)
         put("lon", lon)
-        put("state", packetExportJson.encodeToJsonElement(family.serializer, state).hexBytes())
-    })
+        put("state", packetExportJson.encodeToJsonElement(family.serializer, state))
+    }.exportable())
 
 /**
- * Replaces every byte array in [this] by its hex string. A JSON array of integers is always a byte
- * array in what this app stores - the same rule `genericSearchText` relies on to keep bytes out of
- * the search index.
+ * [this] as it is exported: every byte array replaced by its hex string, every non-finite number
+ * (stored values may be NaN or infinite, see storageJson) by null - plain JSON has neither. A JSON
+ * array of integers is always a byte array in what this app stores - the same rule
+ * `genericSearchText` relies on to keep bytes out of the search index.
  */
-internal fun JsonElement.hexBytes(): JsonElement = when (this) {
-    is JsonObject -> JsonObject(mapValues { (_, value) -> value.hexBytes() })
+internal fun JsonElement.exportable(): JsonElement = when (this) {
+    is JsonObject -> JsonObject(mapValues { (_, value) -> value.exportable() })
     is JsonArray -> if (isRawBytes()) {
         JsonPrimitive(joinToString("") { "%02X".format(Locale.US, it.jsonPrimitive.long.toInt() and 0xFF) })
     } else {
-        JsonArray(map { it.hexBytes() })
+        JsonArray(map { it.exportable() })
     }
-    else -> this
+    JsonNull -> this
+    is JsonPrimitive -> if (!isString && doubleOrNull?.isFinite() == false) JsonNull else this
 }

@@ -47,6 +47,16 @@ class KiwiSdrSource(
         private const val QUEUE_SIZE = 20
         private const val GPS_HEADER_SIZE = 10
         private const val SND_HEADER_SIZE = 7 // 1B flags + 4B seq + 2B smeter
+        /** The most sample bytes the first SND frame may hold - it sizes the whole pipeline's
+         *  buffers (some 60 times its size). Real receivers send a few kilobytes. */
+        private const val MAX_SND_SAMPLE_BYTES = 64 * 1024
+        private const val WEBSOCKET_EXTENSIONS = "Sec-WebSocket-Extensions"
+        private const val MAX_SERVER_TEXT_CHARS = 80
+        /** IQ rates a KiwiSDR streams: 12 kHz, 20.25 kHz on wideband receivers. */
+        private const val MIN_SAMPLE_RATE_HZ = 1_000.0
+        private const val MAX_SAMPLE_RATE_HZ = 100_000.0
+        /** A KiwiSDR receives up to 30 MHz (32 MHz on some). */
+        private const val MAX_BANDWIDTH_HZ = 1_000_000_000.0
         private const val KEEPALIVE_INTERVAL_MS = 1000L
         private const val CONNECT_TIMEOUT_MS = 8000L
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L
@@ -144,6 +154,18 @@ class KiwiSdrSource(
         val client = OkHttpClient.Builder()
             .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // long-lived streaming connection
+            // Redirects are followed (OkHttp's default), as by the reference client kiwiclient:
+            // kiwisdr.com's proxy hosts answer the upgrade with a 307, receivers behind a web
+            // server with a 301 (to https). The password only goes over the connection finally
+            // made with TLS (onOpen), wherever a redirect led.
+            // No per-message compression: OkHttp offers it on every WebSocket and inflates a
+            // compressed message without an output limit - a megabyte that unpacks to a gigabyte
+            // before any of this code sees it. KiwiSDRs don't compress; without the offer a
+            // compressed frame fails the connection ("Unexpected rsv1 flag").
+            .addInterceptor { chain ->
+                val response = chain.proceed(chain.request().newBuilder().removeHeader(WEBSOCKET_EXTENSIONS).build())
+                response.newBuilder().removeHeader(WEBSOCKET_EXTENSIONS).build()
+            }
             .build()
         httpClient = client
 
@@ -151,7 +173,15 @@ class KiwiSdrSource(
         // only needs to be a distinct per-connection integer, not a real time value.
         val wsTimestamp = System.currentTimeMillis() / 1000L
         val scheme = if (useTls) "wss" else "ws"
-        val request = Request.Builder().url("$scheme://$host:$port/$wsTimestamp/SND").build()
+        val request = try {
+            Request.Builder().url("$scheme://$host:$port/$wsTimestamp/SND").build()
+        } catch (e: IllegalArgumentException) {
+            // A host or port OkHttp refuses: a failed open, not an exception on the main thread.
+            Log.e(TAG, "open: invalid address $host:$port", e)
+            client.dispatcher.executorService.shutdown()
+            httpClient = null
+            return false
+        }
         // Kept from here, not only from onOpen: a Stop while connecting must be able to cancel it
         webSocket = client.newWebSocket(request, KiwiWebSocketListener())
         return true
@@ -243,6 +273,11 @@ class KiwiSdrSource(
         if (appended > 0) gpsTimestamps[packet]?.let { IQConverter.stampFromSource(samplePacket, appended, it) }
     }
 
+    /** Text that came from the server (or an exception quoting its answer), as shown in an error:
+     *  printable, and short - a server may put anything there. */
+    private fun serverText(text: String?): String =
+        text.orEmpty().map { if (it.isISOControl()) ' ' else it }.joinToString("").trim().take(MAX_SERVER_TEXT_CHARS)
+
     private fun reportError(message: String) {
         callback?.onIQSourceError(this, message) ?: Log.e(TAG, "reportError: no callback ($message)")
     }
@@ -292,7 +327,10 @@ class KiwiSdrSource(
                 stopKeepalive()
                 ws.close(1000, "no IQ stream")
                 webSocket = null
-                reportError("KiwiSDR at $host:$port connected but sent no IQ stream within ${HANDSHAKE_TIMEOUT_MS / 1000} s")
+                // Typically on purpose: an owner can limit the channels apps get (as opposed to the
+                // receiver's web page), also to none - the receiver then allocates nothing and stays silent.
+                reportError("KiwiSDR at $host:$port connected but sent no IQ stream within ${HANDSHAKE_TIMEOUT_MS / 1000} s. " +
+                        "Its owner may allow only its web page, not apps - try another receiver.")
             }
         }
         thread.name = "Thread-KiwiSdr-Handshake-" + System.currentTimeMillis()
@@ -316,7 +354,9 @@ class KiwiSdrSource(
             }
             this@KiwiSdrSource.webSocket = webSocket
             Log.i(TAG, "onOpen: connected to $host:$port")
-            webSocket.sendCommand("SET auth t=kiwi p=$effectivePassword")
+            // The password only over the connection actually made with TLS, whatever was configured.
+            val password = if (response.request.url.isHttps) effectivePassword else ""
+            webSocket.sendCommand("SET auth t=kiwi p=$password")
             watchHandshake(webSocket)
         }
 
@@ -327,7 +367,7 @@ class KiwiSdrSource(
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
             // KiwiSDRs send MSG frames as binary frames too (their own client only looks at the
             // 3-byte tag): MSG goes to the text parser whatever the opcode, the rest is SND.
-            if (bytes.size >= 3 && bytes.utf8().startsWith("MSG")) {
+            if (bytes.size >= 3 && bytes[0] == 'M'.code.toByte() && bytes[1] == 'S'.code.toByte() && bytes[2] == 'G'.code.toByte()) {
                 handleTextMessage(webSocket, bytes.utf8())
             } else {
                 handleBinaryMessage(bytes)
@@ -346,8 +386,8 @@ class KiwiSdrSource(
             this@KiwiSdrSource.webSocket = null
             // No automatic reconnect (as in RtltcpSource); nothing above the source retries either.
             reportError(
-                if (wasReady) "Connection lost: ${t.message}"
-                else "Could not connect to KiwiSDR at $host:$port: ${t.message}"
+                if (wasReady) "Connection lost: ${serverText(t.message)}"
+                else "Could not connect to KiwiSDR at $host:$port: ${serverText(t.message)}"
             )
         }
 
@@ -356,7 +396,7 @@ class KiwiSdrSource(
             if (!stopRequested) {
                 stopRequested = true
                 stopKeepalive()
-                reportError("Connection closed by server: $reason")
+                reportError("Connection closed by server: ${serverText(reason)}")
             }
             this@KiwiSdrSource.webSocket = null
         }
@@ -386,19 +426,32 @@ class KiwiSdrSource(
                 // Only non-zero codes (bad password, IP already connected, etc.) are errors.
                 if (value != null && value != "0") {
                     stopRequested = true
-                    reportError("KiwiSDR authentication failed (bad password or channel restricted, code=$value)")
+                    reportError("KiwiSDR authentication failed (bad password or channel restricted, code=${serverText(value)})")
                 }
             }
             "down" -> {
                 stopRequested = true
                 reportError("KiwiSDR server at $host:$port is down")
             }
-            "bandwidth" -> value?.toDoubleOrNull()?.let { maxFrequency = it.toLong() }
+            // The server's word, checked: these values size the viewport and the resampler, and a
+            // negative or non-finite one ended the app on the next drag or demodulated packet.
+            "bandwidth" -> value?.toDoubleOrNull()?.takeIf { it > 0 && it <= MAX_BANDWIDTH_HZ }?.let { maxFrequency = it.toLong() }
             "freq_offset" -> value?.toDoubleOrNull()?.let { freqOffsetKHz = it }
             "audio_rate" -> value?.toIntOrNull()?.let {
                 ws.sendCommand("SET AR OK in=$it out=44100")
             }
             "sample_rate" -> value?.toDoubleOrNull()?.let { rate ->
+                if (isReady) {
+                    // The stream's rate is fixed once samples flow: the pipeline was built for it.
+                    Log.w(TAG, "handleMsgParam: ignoring sample rate $rate Hz while streaming")
+                    return
+                }
+                if (!(rate >= MIN_SAMPLE_RATE_HZ && rate <= MAX_SAMPLE_RATE_HZ)) {
+                    stopRequested = true
+                    reportError("KiwiSDR at $host:$port reported an unsupported sample rate (${serverText(value)})")
+                    ws.cancel()
+                    return
+                }
                 streamSampleRate = nominalSampleRate(rate)
                 Log.i(TAG, "handleMsgParam: server sample rate $rate Hz, using $streamSampleRate Hz")
                 converter.sampleRate = streamSampleRate
@@ -448,7 +501,16 @@ class KiwiSdrSource(
 
         if (packetSize == 0) {
             // The first IQ frame fixes packetSize and sizes the buffer pool: the server decides
-            // how many samples one SND frame holds.
+            // how many samples one SND frame holds - within limits.
+            if (sampleByteCount > MAX_SND_SAMPLE_BYTES) {
+                Log.e(TAG, "handleBinaryMessage: first IQ frame holds $sampleByteCount sample bytes")
+                stopRequested = true
+                stopKeepalive()
+                webSocket?.cancel()
+                webSocket = null
+                reportError("KiwiSDR at $host:$port sent IQ frames of an unsupported size ($sampleByteCount bytes)")
+                return
+            }
             packetSize = sampleByteCount
             val newQueue = ArrayBlockingQueue<ByteArray>(QUEUE_SIZE)
             val newReturnQueue = ArrayBlockingQueue<ByteArray>(QUEUE_SIZE)

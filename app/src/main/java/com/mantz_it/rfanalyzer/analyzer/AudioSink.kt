@@ -230,7 +230,8 @@ class AudioSink(
         if (resampler != null && resamplerInputRate == inputRate) return
         resampler?.close()
         val (interpolation, decimation) = RationalResampler.limitDenominator(sampleRate, inputRate)
-        resampler = RationalResampler(interpolation, decimation)
+        // A rate far beyond any audio rate gives no usable ratio: played as it is, not thrown on.
+        resampler = if (interpolation > 0 && decimation > 0) RationalResampler(interpolation, decimation) else null
         resamplerInputRate = inputRate
     }
 

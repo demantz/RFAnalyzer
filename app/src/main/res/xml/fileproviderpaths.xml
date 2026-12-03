@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
+    <!-- Only these two: what is shared is written to cache/shared/ (ui/SharedFiles.kt), so no
+         provider URI can name the DataStores or databases next to them. -->
     <files-path name="recording_files" path="recordings/" />
-    <files-path name="logfile" path="." />
-    <cache-path name="rds_exports" path="." />
+    <cache-path name="shared" path="shared/" />
 </paths>

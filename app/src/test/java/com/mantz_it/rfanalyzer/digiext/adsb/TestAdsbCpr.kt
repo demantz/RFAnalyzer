@@ -128,4 +128,21 @@ class TestAdsbCpr {
         assertEquals(true, aircraft.onGround)
         assertNear(40.6413, -73.7781, aircraft.lat!! to aircraft.lon!!, meters = 3.0)
     }
+
+    /** Zone indices that put the latitude beyond a pole (cprLat0 65536, cprLat1 20971: about 123°)
+     *  are no position; such a position once reached the Map's camera, which throws. */
+    @Test
+    fun aPairBeyondThePoleIsNoPosition() = runBlocking {
+        assertEquals(null, cprDecodeAirborne(CprHalf(65536, 0, 1_000), CprHalf(20971, 0, 1_500)))
+
+        val store = memoryObjectStore(AdsbAircraftFamily)
+        val raw = Bytes(byteArrayOf(0x8D.toByte(), 0xA0.toByte(), 0x12, 0x34) + ByteArray(10))
+        fun half(cprLat: Int, odd: Boolean, ts: Long) = AdsbSpec.packet(timestampMs = ts, frequencyHz = 1_090_000_000L, raw = raw, phy = Unit,
+            data = AirbornePositionPayload(11, 1000, "BARO", cprOddFrame = odd, cprLat = cprLat, cprLon = 0))
+        applyAdsbFrame(store, half(65536, odd = false, ts = 1_000))
+        applyAdsbFrame(store, half(20971, odd = true, ts = 1_500))
+        val row = store.dirtyEntities().single()
+        assertEquals(null, row.lat)
+        assertEquals(null, row.toTrackedObject(AdsbAircraftFamily).state.lat)
+    }
 }

@@ -46,6 +46,16 @@ static SampleHandoff g_handoff;
 // Scheduler shutdown, service stop), and two concurrent stops would both join the driver's threads.
 static std::mutex g_stateMutex;
 
+// The device's bytes as a Java string: printable ASCII only, anything else as '?'. A device may
+// send any bytes, and invalid modified UTF-8 aborts the process under CheckJNI (debuggable builds).
+static jstring printable_string(JNIEnv* env, char* s) {
+    for (char* p = s; *p; ++p) {
+        auto c = static_cast<unsigned char>(*p);
+        if (c < 0x20 || c > 0x7E) *p = '?';
+    }
+    return env->NewStringUTF(s);
+}
+
 // ============================================================
 // JNI: Cache JavaVM
 // ============================================================
@@ -107,13 +117,14 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeVersionStringRead(
         return nullptr;
     }
 
-    char version[128];
+    char version[128] = {};
     int result = airspy_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version));
     if (result != AIRSPY_SUCCESS) {
         LOGE("Failed to read version string, error: %d", result);
         return nullptr;
     }
-    return env->NewStringUTF(version);
+    version[sizeof(version) - 1] = 0;
+    return printable_string(env, version);
 }
 
 
@@ -313,6 +324,9 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetRfBias(
     return result;
 }
 
+static constexpr uint32_t MAX_SAMPLERATES = 64;
+static constexpr uint32_t MAX_SAMPLERATE_HZ = 100000000;
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_mantz_1it_libairspy_AirspyDevice_nativeGetSamplerates(
         JNIEnv* env,
@@ -337,6 +351,12 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeGetSamplerates(
         LOGI("No samplerates available for device %p", device);
         return AIRSPY_SUCCESS; // No error, just no sample rates
     }
+    // The count is what the device reported at open. Real devices have a handful of rates; a
+    // larger count would size this buffer and the list (one Integer each) to gigabytes.
+    if (num_samplerates > MAX_SAMPLERATES) {
+        LOGE("nativeGetSamplerates: device reports %u sample rates, using the first %u", num_samplerates, MAX_SAMPLERATES);
+        num_samplerates = MAX_SAMPLERATES;
+    }
 
     auto* rates_buffer = new uint32_t[num_samplerates];
 
@@ -353,6 +373,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeGetSamplerates(
     jmethodID integerConstructor = env->GetMethodID(integerClass, "<init>", "(I)V");
 
     for (uint32_t i = 0; i < num_samplerates; ++i) {
+        if (rates_buffer[i] == 0 || rates_buffer[i] > MAX_SAMPLERATE_HZ) continue; // no rate a source can run at
         jobject rate_obj = env->NewObject(integerClass, integerConstructor, static_cast<jint>(rates_buffer[i]));
         env->CallBooleanMethod(list_samplerates, addMethod, rate_obj);
         env->DeleteLocalRef(rate_obj); // Avoid local reference table overflow

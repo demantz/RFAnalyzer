@@ -1,11 +1,16 @@
 package com.mantz_it.rfanalyzer.ui
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
 import android.os.Bundle
+import android.util.Log
+import androidx.core.content.ContextCompat
 import com.mantz_it.rfanalyzer.analyzer.AnalyzerService
 import com.mantz_it.rfanalyzer.source.UsbSdrType
 import com.mantz_it.rfanalyzer.ui.tabs.SourceType
@@ -40,6 +45,27 @@ import com.mantz_it.rfanalyzer.ui.tabs.SourceType
 class UsbAttachActivity : Activity() {
 
     companion object {
+        private const val TAG = "UsbAttachActivity"
+
+        /** Devices whose attach was handled in this process and that are still attached. */
+        private val handledDeviceNames = mutableSetOf<String>()
+        private var detachReceiverRegistered = false
+
+        // A re-plugged device often gets the same name again (/dev/bus/usb/001/002 on a phone
+        // whose port drops host mode when unplugged): its name is forgotten when it detaches, so
+        // the next plug-in - a USB dropout's return, start on plug-in - is handled again. Main
+        // thread, like onCreate; registered once, on the application context, for the process.
+        private fun forgetOnDetach(context: Context) {
+            if (detachReceiverRegistered) return
+            detachReceiverRegistered = true
+            ContextCompat.registerReceiver(context.applicationContext, object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action == UsbManager.ACTION_USB_DEVICE_DETACHED)
+                        UsbSdrType.deviceFromIntent(intent)?.let { handledDeviceNames.remove(it.deviceName) }
+                }
+            }, IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED), ContextCompat.RECEIVER_NOT_EXPORTED)
+        }
+
         fun setEnabled(context: Context, enabled: Boolean) {
             val component = ComponentName(context, UsbAttachActivity::class.java)
             val state = if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
@@ -50,7 +76,7 @@ class UsbAttachActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val sourceType = UsbSdrType.deviceFromIntent(intent)?.let { UsbSdrType.of(it) }?.sourceType
+        val sourceType = attachedSdr()?.sourceType
         val service = AnalyzerService.instance
         when {
             sourceType == null -> {}
@@ -60,9 +86,29 @@ class UsbAttachActivity : Activity() {
         finish()
     }
 
+    /**
+     * The SDR this intent announces, if the system really attached it: this activity is exported,
+     * and any app could send it a UsbDevice made up to look like an SDR. So the device must be
+     * attached right now under that name, with the same IDs, this app must have the permission the
+     * user granted for it, and its attach must not have been handled before.
+     */
+    private fun attachedSdr(): UsbSdrType? {
+        val device = UsbSdrType.deviceFromIntent(intent) ?: return null
+        val usbManager = getSystemService(USB_SERVICE) as UsbManager
+        val attached = usbManager.deviceList[device.deviceName]
+        if (attached == null || attached.vendorId != device.vendorId || attached.productId != device.productId || !usbManager.hasPermission(attached)) {
+            Log.w(TAG, "onCreate: ${device.deviceName} is not an attached device this app may open - ignored")
+            return null
+        }
+        forgetOnDetach(this)
+        if (!handledDeviceNames.add(attached.deviceName)) return null
+        return UsbSdrType.of(attached)
+    }
+
     private fun openApp(sourceType: SourceType) {
         startActivity(Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            .putExtra(MainActivity.EXTRA_USB_SDR_ATTACHED, sourceType.name))
+            .putExtra(MainActivity.EXTRA_USB_SDR_ATTACHED, sourceType.name)
+            .putExtra(MainActivity.EXTRA_USB_ATTACH_TOKEN, MainActivity.usbAttachToken))
     }
 }

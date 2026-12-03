@@ -14,6 +14,7 @@ import com.mantz_it.rfanalyzer.network.PotaStationFetcher
 import com.mantz_it.rfanalyzer.network.SotaStationFetcher
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -225,17 +226,21 @@ class StationRepository @Inject constructor(
     fun findBookmarkListByName(name: String, type: BookmarkListType? = null): Flow<BookmarkList?> =
         bookmarkListDao.findByNameAndType(name, type)
 
+    suspend fun findBookmarkListByNameNow(name: String, type: BookmarkListType? = null): BookmarkList? =
+        bookmarkListDao.findByNameAndTypeNow(name, type)
+
     fun getStationsBySource(source: SourceProvider) = stationDao.getStationsBySource(source)
     fun getModeSheetStations(modes: List<DemodulationMode>) = stationDao.getModeSheetStations(modes, SourceProvider.DIGITAL_LIST)
 
     // Update, Insert and Delete
-    suspend fun insertStation(station: Station): Long = stationDao.insert(station.copy(countryName = COUNTRY_CODE_TO_NAME[station.countryCode]))
-    suspend fun insertBand(band: Band): Long = bandDao.insert(band)
-    suspend fun insertBookmarkList(bookmarkList: BookmarkList): Long = bookmarkListDao.insert(bookmarkList)
+    // Every write is cut to StorableLimits: a row too large to read back would fail its table's reads.
+    suspend fun insertStation(station: Station): Long = stationDao.insert(station.storable().copy(countryName = COUNTRY_CODE_TO_NAME[station.countryCode]))
+    suspend fun insertBand(band: Band): Long = bandDao.insert(band.storable())
+    suspend fun insertBookmarkList(bookmarkList: BookmarkList): Long = bookmarkListDao.insert(bookmarkList.storable())
 
-    suspend fun updateStation(station: Station) = stationDao.update(station.copy(countryName = COUNTRY_CODE_TO_NAME[station.countryCode]))
-    suspend fun updateBand(band: Band) = bandDao.update(band)
-    suspend fun updateBookmarkList(bookmarkList: BookmarkList) = bookmarkListDao.update(bookmarkList)
+    suspend fun updateStation(station: Station) = stationDao.update(station.storable().copy(countryName = COUNTRY_CODE_TO_NAME[station.countryCode]))
+    suspend fun updateBand(band: Band) = bandDao.update(band.storable())
+    suspend fun updateBookmarkList(bookmarkList: BookmarkList) = bookmarkListDao.update(bookmarkList.storable())
 
     suspend fun deleteStation(station: Station) = stationDao.delete(station)
     suspend fun deleteBand(band: Band) = bandDao.delete(band)
@@ -433,7 +438,7 @@ class StationRepository @Inject constructor(
             val stations = fetchOnlineStationProvider(onlineStationProvider)
             onlineStationUpdateMutex.withLock {
                 Log.i(TAG, "startOnlineStationProviderUpdate: Replacing stations for ${onlineStationProvider.displayName} ...")
-                stationDao.replaceAllBySource(stations, onlineStationProvider.type)
+                stationDao.replaceAllBySource(stations.map { it.storable() }, onlineStationProvider.type)
             }
         }
         onlineStationUpdateMutex.withLock {
@@ -448,8 +453,10 @@ class StationRepository @Inject constructor(
 
     private fun currentDigitalStationList(): StationListFile? {
         val bundled = runCatching { context.assets.open(DigitalStationList.ASSET_PATH).use { it.readBytes() } }.getOrNull()
-        val downloaded = runCatching { digitalStationListCache.takeIf { it.exists() }?.readBytes() }.getOrNull()
-        return listOfNotNull(bundled, downloaded).mapNotNull(DigitalStationList::parse).maxByOrNull { it.version }
+        val downloaded = runCatching {
+            digitalStationListCache.takeIf { it.exists() && it.length() <= DigitalStationList.MAX_LIST_BYTES }?.readBytes()
+        }.getOrNull()
+        return listOfNotNull(bundled, downloaded).mapNotNull { DigitalStationList.parse(it) }.maxByOrNull { it.version }
     }
 
     /** Downloads the published list and keeps it if it is newer than what the app has - only while
@@ -473,6 +480,19 @@ class StationRepository @Inject constructor(
      */
     suspend fun applyDigitalStationList() = withContext(Dispatchers.IO) {
         appStateRepository.digitalStationListApplied.awaitInitialized()
+        try {
+            applyDigitalStationListLocked()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Runs at every start: a list that cannot be applied must not end the app each time.
+            // The downloaded copy is dropped, so the next attempt takes the bundled one.
+            Log.e(TAG, "applyDigitalStationList: failed - removing the downloaded list", e)
+            runCatching { digitalStationListCache.delete() }
+        }
+    }
+
+    private suspend fun applyDigitalStationListLocked() {
         onlineStationUpdateMutex.withLock {
             if (!SourceProvider.DIGITAL_LIST.shown) {
                 if (appStateRepository.digitalStationListApplied.value.isNotEmpty()) {
@@ -487,7 +507,7 @@ class StationRepository @Inject constructor(
             if (key == appStateRepository.digitalStationListApplied.value) return@withLock
             Log.i(TAG, "applyDigitalStationList: version ${list.version} for ${DigitalStationList.areaKey(location)}")
             val oldStations = stationDao.getStationsBySource(SourceProvider.DIGITAL_LIST).first()
-            stationDao.replaceAllBySource(DigitalStationList.toStations(list, location, oldStations, System.currentTimeMillis()), SourceProvider.DIGITAL_LIST)
+            stationDao.replaceAllBySource(DigitalStationList.toStations(list, location, oldStations, System.currentTimeMillis()).map { it.storable() }, SourceProvider.DIGITAL_LIST)
             appStateRepository.digitalStationListApplied.set(key)
         }
     }

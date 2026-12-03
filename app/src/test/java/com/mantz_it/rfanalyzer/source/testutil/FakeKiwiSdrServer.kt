@@ -55,6 +55,10 @@ class FakeKiwiSdrServer {
     @Volatile private var input: InputStream? = null
 
     val receivedCommands = CopyOnWriteArrayList<String>()
+    /** The client's upgrade request headers, names in lower case. */
+    val requestHeaders = java.util.concurrent.ConcurrentHashMap<String, String>()
+    /** Answer the upgrade accepting per-message compression, whatever the client offered. */
+    @Volatile var acceptDeflate = false
     @Volatile var requestPath: String? = null
         private set
 
@@ -108,6 +112,7 @@ class FakeKiwiSdrServer {
             val line = reader.readLine() ?: break
             if (line.isEmpty()) break
             val idx = line.indexOf(':')
+            if (idx > 0) requestHeaders[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
             if (idx > 0 && line.substring(0, idx).trim().equals("Sec-WebSocket-Key", ignoreCase = true)) {
                 key = line.substring(idx + 1).trim()
             }
@@ -120,7 +125,8 @@ class FakeKiwiSdrServer {
         val response = "HTTP/1.1 101 Switching Protocols\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
-            "Sec-WebSocket-Accept: $accept\r\n\r\n"
+            "Sec-WebSocket-Accept: $accept\r\n" +
+            (if (acceptDeflate) "Sec-WebSocket-Extensions: permessage-deflate\r\n" else "") + "\r\n"
         out.write(response.toByteArray(StandardCharsets.US_ASCII))
         out.flush()
         return true
@@ -196,11 +202,11 @@ class FakeKiwiSdrServer {
         }
     }
 
-    private fun sendFrame(opcode: Int, payload: ByteArray) {
+    private fun sendFrame(opcode: Int, payload: ByteArray, rsv1: Boolean = false) {
         val out = output ?: return
         synchronized(this) {
             val header = ArrayList<Byte>(10)
-            header.add((0x80 or opcode).toByte()) // FIN + opcode, never masked (server->client)
+            header.add((0x80 or (if (rsv1) 0x40 else 0) or opcode).toByte()) // FIN (+ RSV1) + opcode, never masked (server->client)
             val len = payload.size
             when {
                 len <= 125 -> header.add(len.toByte())
@@ -229,6 +235,9 @@ class FakeKiwiSdrServer {
     fun sendText(message: String) = sendFrame(OPCODE_TEXT, message.toByteArray(StandardCharsets.UTF_8))
 
     fun sendBinary(bytes: ByteArray) = sendFrame(OPCODE_BINARY, bytes)
+
+    /** A binary message marked as per-message compressed (RSV1), [deflated] its raw DEFLATE data. */
+    fun sendCompressedBinary(deflated: ByteArray) = sendFrame(OPCODE_BINARY, deflated, rsv1 = true)
 
     /**
      * Builds and sends one SND binary frame carrying an IQ (stereo) payload: 7-byte SND

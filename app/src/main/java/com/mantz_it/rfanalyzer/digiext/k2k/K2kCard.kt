@@ -1,5 +1,7 @@
 package com.mantz_it.rfanalyzer.digiext.k2k
 
+import com.mantz_it.rfanalyzer.digiext.ui.common.withoutBlankLines
+import com.mantz_it.rfanalyzer.digiext.ui.common.lineBreaksAs
 import com.mantz_it.rfanalyzer.digiext.ui.common.LocalDigitalClock
 import com.mantz_it.rfanalyzer.digiext.callsign.withFlag
 import androidx.compose.foundation.layout.Box
@@ -78,9 +80,8 @@ internal fun k2kSizeText(message: K2kTransmission): String = metaLine(
 
 /** A row's text: who to whom, then the text on one line. */
 internal fun k2kRowText(message: K2kTransmission): String =
-    (k2kCallsText(message.data)?.let { "$it: " } ?: "") + message.data.text.trim().replace(LINE_BREAKS, " ⏎ ").replace(SPACES, " ")
+    (k2kCallsText(message.data)?.let { "$it: " } ?: "") + message.data.text.trim().lineBreaksAs(" ⏎ ").replace(SPACES, " ")
 
-private val LINE_BREAKS = Regex("\\s*(\r\n|\r|\n)+\\s*")
 private val SPACES = Regex("[ \t]+")
 
 /**
@@ -163,7 +164,7 @@ internal fun K2kTicker(current: K2kTransmission?, earlierText: String, context: 
         }
         // A long broadcast is stored in parts: the end of the previous ones stays above the new part.
         val tail = (earlierText + current.data.text).takeLast(if (expansion.open) OPEN_TICKER_TAIL_CHARS else TICKER_TAIL_CHARS)
-            .replace("\r\n", "\n").replace('\r', '\n').trimEnd().replace(BLANK_LINES, "\n")
+            .replace("\r\n", "\n").replace('\r', '\n').trimEnd().withoutBlankLines()
         if (lines > 1) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().height(20.dp)) {
                 Text(
@@ -197,4 +198,3 @@ internal fun K2kTicker(current: K2kTransmission?, earlierText: String, context: 
     }
 }
 
-private val BLANK_LINES = Regex("(\\s*(\r\n|\r|\n)){2,}")

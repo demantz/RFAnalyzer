@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FiberManualRecord
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SettingsInputAntenna
@@ -33,6 +32,7 @@ import androidx.paging.compose.collectAsLazyPagingItems
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.digiext.digitalMode
 import com.mantz_it.rfanalyzer.ui.MainViewModel
+import com.mantz_it.rfanalyzer.ui.composable.IconBinaryRain
 import com.mantz_it.rfanalyzer.digiext.ui.DigitalTabActions
 import com.mantz_it.rfanalyzer.digiext.ui.DigitalTabComposable
 
@@ -52,7 +52,7 @@ enum class AnalyzerTabs(val displayName: String, val icon: ImageVector) {
     SOURCE("Source", Icons.Filled.SettingsInputAntenna),
     DEMODULATION("Demodulation", Icons.Filled.GraphicEq),
     // The Digital tab (with its Overview/Raw/Map subtabs, DigitalTab.kt's PacketsView)
-    PACKETS("Digital", Icons.Filled.Memory),
+    PACKETS("Digital", IconBinaryRain),
     RECORDING("Recording", Icons.Filled.FiberManualRecord),
     DISPLAY("Display", Icons.Filled.SsidChart),
     SETTINGS("Settings", Icons.Filled.Settings),

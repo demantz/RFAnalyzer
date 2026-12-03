@@ -11,6 +11,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -292,6 +294,14 @@ fun MapInfoWindow(
 
 private val MIN_INFO_WINDOW_HEIGHT = 96.dp
 
+/** MapLibre ships its native libraries for arm64-v8a, armeabi-v7a and x86_64 only, while the app
+ *  also supports 32-bit x86: there the first map crashed (UnsatisfiedLinkError). The ABI list
+ *  can't tell (x86 devices with ARM translation list armeabi-v7a, but the app runs as x86), so
+ *  this loads the library the map's JNI library depends on - the map loads it anyway. */
+object MapSupport {
+    val available: Boolean = runCatching { System.loadLibrary("maplibre-native-c") }.isSuccess
+}
+
 @Composable
 fun MaplibreView(
     modifier: Modifier = Modifier,
@@ -316,6 +326,12 @@ fun MaplibreView(
     home: MapHome? = null,
     selectedMarkerComposable: @Composable () -> Unit = {}
 ) {
+    if (!MapSupport.available) {
+        Box(modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+            Text("The map is not available on this device.", style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
     // "Show my location" button and indicator for every map (Digital tab's Map, KiwiSDR picker).
     // Location is collected only once permission is granted; the button below requests it.
     val locationState = rememberLocationState()

@@ -89,7 +89,7 @@ fun qrzUrl(callsign: String): String = "https://www.qrz.com/db/${Uri.encode(call
 fun aprsFiUrl(callsign: String): String = "https://aprs.fi/info/a/${Uri.encode(callsign)}"
 
 /** FlightAware's "current flight for this Mode S hex" redirect endpoint. */
-fun flightAwareUrl(icaoHex: String): String = "https://flightaware.com/live/modes/$icaoHex/redirect"
+fun flightAwareUrl(icaoHex: String): String = "https://flightaware.com/live/modes/${Uri.encode(icaoHex)}/redirect"
 
 fun pskReporterUrl(callsign: String): String =
     "https://www.pskreporter.info/pskmap.html?callsign=${Uri.encode(callsign)}"
