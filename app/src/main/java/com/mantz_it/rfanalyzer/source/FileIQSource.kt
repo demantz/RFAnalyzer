@@ -6,11 +6,14 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import com.mantz_it.rfanalyzer.ui.tabs.FilesourceFileFormat
+import com.mantz_it.rfanalyzer.util.LogPrivacy
 import com.mantz_it.rfanalyzer_ipc.SamplePacket
 import java.io.BufferedInputStream
+import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.Locale
 import kotlin.math.min
 
 /**
@@ -40,6 +43,9 @@ class FileIQSource : IQSourceInterface {
     private var bytesRead = 0L               // bytes read since sampling started
     private var filePosition = 0L            // byte offset in the file of the next read
     private var packetFilePosition = 0L      // byte offset in the file of the packet in the buffer
+    // The end (or a file too short to play) is reported once: the Scheduler asks again until the
+    // stop it causes arrives.
+    @Volatile private var ended = false
     private var lastTooSlowLogMs = 0L        // the "too slow for the sample rate" log line, at most every 5 s
     private var tooSlowLogsSuppressed = 0
 
@@ -104,7 +110,7 @@ class FileIQSource : IQSourceInterface {
             inputStream = BufferedInputStream(stream)
             true
         } catch (e: IOException) {
-            Log.e(LOGTAG, "openFile: Error while opening file: ${e.message}")
+            Log.e(LOGTAG, "openFile: Error while opening file: $e")
             reportError("Error while opening file: ${e.message}")
             false
         } catch (e: RuntimeException) {
@@ -125,8 +131,26 @@ class FileIQSource : IQSourceInterface {
         }
         filePosition = 0
         if (!openFile()) return false
+        val size = fileSize()
+        Log.i(LOGTAG, "open: ${LogPrivacy.uri(uri, filename)}, " +
+                (if (size != null) String.format(Locale.ROOT, "%.1f MB (%.1f s)", size / 1e6, size.toDouble() / bytesPerSample / fileSampleRate) else "size unknown") +
+                ", format $fileFormat ($bytesPerSample bytes per sample), $fileSampleRate Sps, $fileFrequency Hz, repeat ${if (isRepeat) "on" else "off"}")
         callback.onIQSourceReady(this)
         return true
+    }
+
+    /** The file's size in bytes, null if its provider doesn't say. */
+    private fun fileSize(): Long? {
+        val uri = uri ?: return null
+        return try {
+            if (uri.scheme != "content") uri.path?.let { File(it).length() }
+            else contentResolver?.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index != -1 && cursor.moveToFirst() && !cursor.isNull(index)) cursor.getLong(index) else null
+            }
+        } catch (e: RuntimeException) {
+            null
+        }
     }
 
     // Open while there is a stream (not by available(): that is 0 at the end of the file and for
@@ -139,7 +163,7 @@ class FileIQSource : IQSourceInterface {
             inputStream?.close()
             true
         } catch (e: IOException) {
-            Log.e(LOGTAG, "close: Error while closing file: ${e.message}")
+            Log.e(LOGTAG, "close: Error while closing file: $e")
             reportError("Unexpected error while closing file: ${e.message}")
             false
         }
@@ -162,18 +186,19 @@ class FileIQSource : IQSourceInterface {
                     if (nameIndex != -1 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
                 }
             } catch (e: RuntimeException) {
-                Log.e(LOGTAG, "filename: Cannot query file name: ${e.message}")
+                Log.e(LOGTAG, "filename: Cannot query file name: $e")
                 null
             }
         }
 
+    // Set by the app at every start like any source's: a file keeps its own (not an error).
     override var sampleRate: Int
         get() = fileSampleRate
-        set(_) { Log.e(LOGTAG, "Setting the sample rate is not supported on a file source") }
+        set(value) { if (value != fileSampleRate) Log.d(LOGTAG, "sampleRate: a file plays at its own rate ($fileSampleRate, not $value)") }
 
     override var frequency: Long
         get() = fileFrequency
-        set(_) { Log.e(LOGTAG, "Setting the frequency is not supported on a file source") }
+        set(value) { if (value != fileFrequency) Log.d(LOGTAG, "frequency: a file stays at its own frequency ($fileFrequency, not $value)") }
 
     override val maxFrequency: Long get() = fileFrequency
 
@@ -188,6 +213,10 @@ class FileIQSource : IQSourceInterface {
 
     override fun getPacket(timeout: Int): ByteArray? {
         val stream = inputStream ?: return null
+        if (ended) {
+            try { Thread.sleep(min(timeout.toLong(), 100L)) } catch (_: InterruptedException) {}
+            return null
+        }
         var packet: ByteArray? = null
         try {
             if (readFully(stream, buffer) == buffer.size) {
@@ -197,7 +226,7 @@ class FileIQSource : IQSourceInterface {
                 packet = buffer
             } else if (isRepeat) {
                 // rewind and try again:
-                Log.i(LOGTAG, "getPacket: End of File. Rewind!")
+                Log.i(LOGTAG, "getPacket: End of File after $filePosition bytes - from the start")
                 stream.close()
                 if (!openFile()) {
                     Log.e(LOGTAG, "getPacket: Error while reopening file.")
@@ -209,10 +238,19 @@ class FileIQSource : IQSourceInterface {
                     packetFilePosition = 0
                     filePosition = buffer.size.toLong()
                     packet = buffer
+                } else {
+                    // shorter than one packet: rewinding again on every call would only spin
+                    Log.e(LOGTAG, "getPacket: the file holds less than one packet ($packetSize bytes)")
+                    ended = true
+                    reportError("The file is too short to play (less than ${packetSize / bytesPerSample} samples)")
+                    return null
                 }
             } else {
-                Log.i(LOGTAG, "getPacket: End of File")
-                reportError("End of File")
+                Log.i(LOGTAG, "getPacket: End of File after $filePosition bytes " +
+                        "(${String.format(Locale.ROOT, "%.1f", filePosition.toDouble() / bytesPerSample / fileSampleRate)} s of signal)")
+                ended = true
+                reportError(END_OF_FILE)
+                return null
             }
 
             // Simulate sample rate of real hardware:
@@ -229,7 +267,7 @@ class FileIQSource : IQSourceInterface {
                 tooSlowLogsSuppressed++
             }
         } catch (e: IOException) {
-            Log.e(LOGTAG, "getPacket: Error while reading from file: ${e.message}")
+            Log.e(LOGTAG, "getPacket: Error while reading from file: $e")
             reportError("Unexpected error while reading file: ${e.message}")
         } catch (e: InterruptedException) {
             Log.w(LOGTAG, "getPacket: Interrupted while sleeping!")
@@ -244,6 +282,7 @@ class FileIQSource : IQSourceInterface {
     override fun startSampling() {
         startTime = System.nanoTime()
         bytesRead = 0
+        ended = false
     }
 
     override fun stopSampling() {
@@ -267,6 +306,9 @@ class FileIQSource : IQSourceInterface {
 
     companion object {
         private const val LOGTAG = "FileIQSource"
+
+        /** The error that ends a file's playback (not a failure: AnalyzerService logs it as INFO). */
+        const val END_OF_FILE = "End of File"
 
         /** The fastest rate a file is played at - that of the fastest source (HackRF, 20 MSps). */
         const val MAX_SAMPLE_RATE = 20_000_000L

@@ -1,8 +1,11 @@
 package com.mantz_it.rfanalyzer.analyzer
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioRouting
 import android.media.AudioTrack
+import android.os.SystemClock
 import android.util.Log
 import com.mantz_it.rfanalyzer.dsp.RationalResampler
 import com.mantz_it.rfanalyzer_ipc.SamplePacket
@@ -39,6 +42,37 @@ class AudioSink(
 ) : Thread() {
     companion object {
         private const val LOGTAG = "AudioSink"
+
+        private fun writeErrorName(code: Int) = when (code) {
+            AudioTrack.ERROR_INVALID_OPERATION -> "ERROR_INVALID_OPERATION"
+            AudioTrack.ERROR_BAD_VALUE -> "ERROR_BAD_VALUE"
+            AudioTrack.ERROR_DEAD_OBJECT -> "ERROR_DEAD_OBJECT"
+            AudioTrack.ERROR -> "ERROR"
+            else -> "error $code"
+        }
+
+        /** The kind of output - never its name (a Bluetooth device's is the user's). */
+        fun deviceTypeName(type: Int) = when (type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired headset"
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired headphones"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth A2DP"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth SCO"
+            AudioDeviceInfo.TYPE_USB_DEVICE -> "USB device"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "USB headset"
+            AudioDeviceInfo.TYPE_USB_ACCESSORY -> "USB accessory"
+            AudioDeviceInfo.TYPE_HDMI -> "HDMI"
+            AudioDeviceInfo.TYPE_LINE_ANALOG -> "line out"
+            AudioDeviceInfo.TYPE_LINE_DIGITAL -> "digital line out"
+            AudioDeviceInfo.TYPE_AUX_LINE -> "aux line"
+            AudioDeviceInfo.TYPE_HEARING_AID -> "hearing aid"
+            26 -> "BLE headset" // TYPE_BLE_HEADSET, API 31
+            27 -> "BLE speaker" // TYPE_BLE_SPEAKER, API 31
+            30 -> "BLE broadcast" // TYPE_BLE_BROADCAST, API 33
+            AudioDeviceInfo.TYPE_REMOTE_SUBMIX -> "remote submix (casting)"
+            else -> "device type $type"
+        }
         /** Samples the queue's packets hold together: few large packets or many small ones. */
         private const val QUEUE_SAMPLES = 262_144
         private const val MIN_QUEUE_SIZE = 2
@@ -63,6 +97,21 @@ class AudioSink(
     private var underrunCount = 0     // the track's underruns already answered
     private var framesWritten = 0L    // to the current track
     private var playingSinceMs = 0L
+    // For the log: underruns of earlier tracks (a stereo switch makes a new one), failed writes,
+    // the output the audio goes to
+    private var earlierUnderruns = 0
+    private var writeErrors = 0
+    private var lastTrackRecreateMs = 0L   // SystemClock.elapsedRealtime()
+    private var deadTracks = 0
+    private var failedTrackCreations = 0
+    @Volatile private var outputType = -1
+    private val routingListener = AudioRouting.OnRoutingChangedListener { router ->
+        val type = router.routedDevice?.type ?: return@OnRoutingChangedListener
+        if (type != outputType) {
+            Log.i(LOGTAG, "audio output: ${deviceTypeName(type)}" + (if (outputType != -1) " (was ${deviceTypeName(outputType)})" else ""))
+            outputType = type
+        }
+    }
 
     // Converts whatever rate an incoming packet is tagged with to `sampleRate`. Rebuilt (see
     // ensureResampler()) whenever the incoming rate changes - e.g. switching between digital
@@ -96,7 +145,6 @@ class AudioSink(
     }
 
     private fun createAudioTrack() {
-        Log.d(LOGTAG, "createAudioTrack: Creating new AudioTrack (stereo=$stereo)...")
         val channelMask = if (stereo) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -119,6 +167,10 @@ class AudioSink(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
             .apply { setBufferSizeInFrames(bufferFramesFor(cushionFrames)) }
+        audioTrack?.addOnRoutingChangedListener(routingListener, null) // called on the main thread
+        Log.i(LOGTAG, "createAudioTrack: $sampleRate Hz ${if (stereo) "stereo" else "mono"}, buffer " +
+                "${(audioTrack?.bufferSizeInFrames ?: 0) * 1000L / sampleRate} ms (system minimum ${initialCushionFrames * 1000L / sampleRate} ms" +
+                "${if (lowPerformanceMode) " x10, low-performance mode" else ""}), queue of ${inputQueue.remainingCapacity() + inputQueue.size} packets")
         underrunCount = 0
         framesWritten = 0
         currentlySetToStereo = stereo
@@ -189,7 +241,7 @@ class AudioSink(
         return try {
             if (timeout <= 0) outputQueue.poll() else outputQueue.poll(timeout.toLong(), TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
-            Log.e(LOGTAG, "getPacketBuffer: Interrupted. return null...")
+            Log.d(LOGTAG, "getPacketBuffer: interrupted (the demodulator stops)")
             null
         }
     }
@@ -260,12 +312,7 @@ class AudioSink(
 
         // Continuously write the data from the queue to the audio track:
         while (!stopRequested) {
-            if (currentlySetToStereo != stereo) {
-                audioTrack!!.stop()
-                audioTrack!!.release()
-                createAudioTrack()
-                audioTrack!!.play()
-            }
+            if (currentlySetToStereo != stereo && audioTrack != null) recreateAudioTrack()
 
             val packet: SamplePacket
             try {
@@ -284,7 +331,7 @@ class AudioSink(
                 }
                 packet = polled
             } catch (e: InterruptedException) {
-                Log.e(LOGTAG, "run: Interrupted while polling from queue. stop")
+                Log.i(LOGTAG, "run: interrupted while polling the queue - stopping")
                 stopRequested = true
                 break
             }
@@ -318,10 +365,46 @@ class AudioSink(
         resampler = null
 
         // stop audio playback:
-        audioTrack!!.stop()
-        audioTrack!!.release()
+        val underruns = earlierUnderruns + (audioTrack?.underrunCount ?: 0)
+        audioTrack?.let { releaseTrack(it) }
+        audioTrack = null
         this.stopRequested = true
-        Log.i(LOGTAG, "AudioSink stopped. (Thread: ${this.name})")
+        Log.i(LOGTAG, "AudioSink stopped after ${(System.currentTimeMillis() - playingSinceMs) / 1000} s: $underruns underruns, " +
+                "cushion ${cushionFrames * 1000L / sampleRate} ms" + (if (writeErrors > 0) ", $writeErrors failed writes" else "") +
+                (if (outputType != -1) ", output ${deviceTypeName(outputType)}" else ""))
+    }
+
+    /**
+     * A new track for the stereo setting, or after the old one died. Android can't create one while
+     * the audio server is gone (build() throws): then there is no track, the audio is dropped and
+     * writeToAudioTrack() tries again every 5 s.
+     */
+    private fun recreateAudioTrack() {
+        audioTrack?.let {
+            earlierUnderruns += it.underrunCount
+            releaseTrack(it)
+        }
+        audioTrack = null
+        try {
+            createAudioTrack()
+            audioTrack!!.play()
+            if (failedTrackCreations > 0) Log.i(LOGTAG, "recreateAudioTrack: a new track after $failedTrackCreations failed tries")
+            failedTrackCreations = 0
+        } catch (e: RuntimeException) {
+            if (failedTrackCreations++ == 0) Log.w(LOGTAG, "recreateAudioTrack: no new track - the audio is dropped, a new try every 5 s: $e")
+            audioTrack?.let { releaseTrack(it) }
+            audioTrack = null
+        }
+    }
+
+    private fun releaseTrack(track: AudioTrack) {
+        try {
+            track.stop()
+        } catch (e: IllegalStateException) {
+            Log.d(LOGTAG, "releaseTrack: $e")
+        }
+        track.removeOnRoutingChangedListener(routingListener)
+        track.release()
     }
 
     /**
@@ -349,11 +432,28 @@ class AudioSink(
     // the chain delivers audio as fast as the track plays it. A blocking write returns early when
     // the track is stopped, paused or flushed.
     private fun writeToAudioTrack(packet: SamplePacket) {
+        val track = audioTrack
+        if (track == null) {
+            if (!stopRequested && SystemClock.elapsedRealtime() - lastTrackRecreateMs > 5000) {
+                lastTrackRecreateMs = SystemClock.elapsedRealtime()
+                recreateAudioTrack()
+            }
+            return
+        }
         var samplesWritten = 0
         while (samplesWritten < packet.size() && !stopRequested) {
-            val written = audioTrack!!.write(packet.re(), samplesWritten, packet.size() - samplesWritten, AudioTrack.WRITE_BLOCKING)
+            val written = track.write(packet.re(), samplesWritten, packet.size() - samplesWritten, AudioTrack.WRITE_BLOCKING)
             if (written < 0) {
-                Log.e(LOGTAG, "writeToAudioTrack: AudioTrack.write failed ($written)")
+                // once, not for every chunk that follows (the stop line has the count)
+                if (writeErrors++ == 0) Log.e(LOGTAG, "writeToAudioTrack: AudioTrack.write failed: ${writeErrorName(written)}")
+                // The audio server restarted or the output went away: this track stays silent for
+                // good. A new one, at most every 5 s.
+                if (written == AudioTrack.ERROR_DEAD_OBJECT && !stopRequested &&
+                        SystemClock.elapsedRealtime() - lastTrackRecreateMs > 5000) {
+                    lastTrackRecreateMs = SystemClock.elapsedRealtime()
+                    if (deadTracks++ < 3) Log.w(LOGTAG, "writeToAudioTrack: the track is dead - creating a new one")
+                    recreateAudioTrack()
+                }
                 return
             }
             if (written == 0) return // stopped or paused under us

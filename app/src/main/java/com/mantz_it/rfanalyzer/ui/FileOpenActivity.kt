@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import com.mantz_it.rfanalyzer.util.LogPrivacy
 
 /**
  * <h1>RF Analyzer - File Open Activity</h1>
@@ -30,7 +31,7 @@ class FileOpenActivity: ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val uri = intent.data
-        Log.i(TAG, "onCreate: uri=$uri")
+        Log.i(TAG, "onCreate: uri=${LogPrivacy.uri(uri)}")
 
         // Only what a file manager or browser shares: a content URI. Any app can send this activity
         // an explicit intent, with a file: URI into this app's own files, say.
@@ -50,7 +51,7 @@ class FileOpenActivity: ComponentActivity() {
             startActivity(mainIntent)
         } catch (e: RuntimeException) {
             // SecurityException: a URI this app may not pass on (a provider it cannot read itself)
-            Log.w(TAG, "onCreate: cannot forward $uri", e)
+            Log.w(TAG, "onCreate: cannot forward ${LogPrivacy.uri(uri)}", e)
             Toast.makeText(this, "Cannot open this file", Toast.LENGTH_SHORT).show()
         }
         finish()

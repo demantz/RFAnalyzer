@@ -9,6 +9,9 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.sqlite.db.SupportSQLiteDatabase
+import java.util.Locale
 import com.mantz_it.rfanalyzer.database.RepairOversizedRows
 import com.mantz_it.rfanalyzer.database.AppDatabase
 import com.mantz_it.rfanalyzer.database.AppStateRepository
@@ -74,7 +77,7 @@ object AppModule {
             val version = db.version
             db.close()
             if (version > CURRENT_DB_SCHEMA_VERSION) {
-                Log.d("AppModule", "Database Schema too new ($version > $CURRENT_DB_SCHEMA_VERSION).")
+                Log.e("AppModule", "Database Schema too new ($version > $CURRENT_DB_SCHEMA_VERSION) - toast: update the app or clear its data")
                 Toast.makeText(context, "Database Version too new ($version > $CURRENT_DB_SCHEMA_VERSION): Update App or clear App Data!", Toast.LENGTH_LONG).show()
                 Thread.sleep(3000)
             }
@@ -88,6 +91,7 @@ object AppModule {
         // Rows too large to read back (an import before StorableLimits) would fail every read of
         // their table - the start screen's among them.
         .addCallback(RepairOversizedRows)
+        .addCallback(LogDatabaseOpen(context, dbName))
         .build()
     }
 
@@ -117,6 +121,7 @@ object AppModule {
             "digital_packets_db"
         )
             // A schema change needs a real Migration (CURRENT_DIGITAL_PACKET_DB_SCHEMA_VERSION)
+            .addCallback(LogDatabaseOpen(context, "digital_packets_db"))
             .build()
     }
 
@@ -208,5 +213,17 @@ object AppModule {
         digitalExtensionRepository: DigitalExtensionRepository,
     ): DigitalExtensionStatus {
         return DigitalExtensionStatus(context, appStateRepository, digitalExtensionRepository.extensionConnectionState)
+    }
+}
+
+/** One line per database open: its schema version and size, or that it was just created. */
+private class LogDatabaseOpen(private val context: Context, private val name: String) : RoomDatabase.Callback() {
+    override fun onCreate(db: SupportSQLiteDatabase) {
+        Log.i("AppModule", "$name created (schema ${db.version})")
+    }
+
+    override fun onOpen(db: SupportSQLiteDatabase) {
+        Log.i("AppModule", "$name open: schema ${db.version}, " +
+                String.format(Locale.ROOT, "%.1f MB", context.getDatabasePath(name).length() / 1e6))
     }
 }

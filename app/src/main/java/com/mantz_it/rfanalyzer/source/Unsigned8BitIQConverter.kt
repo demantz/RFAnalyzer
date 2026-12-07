@@ -25,7 +25,7 @@ class Unsigned8BitIQConverter(
     private val nativeMixer: NativeIQMixerUnsigned? = if (forceKotlinFallback) null else try {
         NativeIQMixerUnsigned()
     } catch (e: Throwable) {
-        Log.w(LOGTAG, "Native IQMixerUnsigned unavailable, falling back to the Kotlin implementation: ${e.message}")
+        Log.w(LOGTAG, "Native IQMixerUnsigned unavailable, falling back to the Kotlin implementation: $e")
         null
     }
 

@@ -95,7 +95,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeOpenFd(
     int result = airspy_open_fd(&device, fd);
 
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to open Airspy device, error: %d", result);
+        LOGE("Failed to open Airspy device, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
         return result;
     }
     LOGI("Airspy device opened successfully, pointer: %p", device);
@@ -120,7 +120,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeVersionStringRead(
     char version[128] = {};
     int result = airspy_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version));
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to read version string, error: %d", result);
+        LOGE("Failed to read version string, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
         return nullptr;
     }
     version[sizeof(version) - 1] = 0;
@@ -142,7 +142,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeClose(
     LOGI("Closing Airspy device, pointer: %p", device);
     int result = airspy_close(device); // also stops a running stream
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to close Airspy device, error: %d", result);
+        LOGE("Failed to close Airspy device, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     g_handoff.unbind(env);
     return result;
@@ -179,7 +179,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetLnaGain(
     LOGI("Setting LNA gain to %d for device %p", gain_value, device);
     int result = airspy_set_lna_gain(device, gain_value);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set LNA gain, error: %d", result);
+        LOGE("Failed to set LNA gain, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -199,7 +199,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetMixerGain(
     LOGI("Setting Mixer gain to %d for device %p", gain_value, device);
     int result = airspy_set_mixer_gain(device, gain_value);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set Mixer gain, error: %d", result);
+        LOGE("Failed to set Mixer gain, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -219,7 +219,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetVgaGain(
     LOGI("Setting VGA gain to %d for device %p", gain_value, device);
     int result = airspy_set_vga_gain(device, gain_value);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set VGA gain, error: %d", result);
+        LOGE("Failed to set VGA gain, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -239,7 +239,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetLinearityGain(
     LOGI("Setting Linearity gain to %d for device %p", gain_value, device);
     int result = airspy_set_linearity_gain(device, gain_value);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set Linearity gain, error: %d", result);
+        LOGE("Failed to set Linearity gain, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -259,7 +259,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetSensitivityGain(
     LOGI("Setting Sensitivity gain to %d for device %p", gain_value, device);
     int result = airspy_set_sensitivity_gain(device, gain_value);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set Sensitivity gain, error: %d", result);
+        LOGE("Failed to set Sensitivity gain, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -279,7 +279,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetSampleRate(
     LOGI("Setting sample rate to %u for device %p", rate, device);
     int result = airspy_set_samplerate(device, rate);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set sample rate, error: %d", result);
+        LOGE("Failed to set sample rate, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -296,10 +296,10 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetFrequency(
         return AIRSPY_ERROR_INVALID_PARAM;
     }
     uint32_t freq = static_cast<uint32_t>(freq_hz);
-    LOGI("Setting frequency to %u Hz for device %p", freq, device);
+    // Not logged on success: every retune (dragging the spectrum) comes through here.
     int result = airspy_set_freq(device, freq);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set frequency, error: %d", result);
+        LOGE("Failed to set frequency, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -319,7 +319,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeSetRfBias(
     LOGI("Setting RF bias to %d for device %p", bias_value, device);
     int result = airspy_set_rf_bias(device, bias_value);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to set RF bias, error: %d", result);
+        LOGE("Failed to set RF bias, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
     }
     return result;
 }
@@ -343,7 +343,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeGetSamplerates(
     // First call to get the number of available sample rates
     int result = airspy_get_samplerates(device, &num_samplerates, 0);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to get number of samplerates, error: %d", result);
+        LOGE("Failed to get number of samplerates, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
         return result;
     }
 
@@ -362,7 +362,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeGetSamplerates(
 
     result = airspy_get_samplerates(device, rates_buffer, num_samplerates);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("Failed to get samplerates, error: %d", result);
+        LOGE("Failed to get samplerates, error: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
         delete[] rates_buffer;
         return result;
     }
@@ -420,7 +420,7 @@ Java_com_mantz_1it_libairspy_AirspyDevice_nativeStartRX(JNIEnv *env, jobject thi
 
     int result = airspy_start_rx(device, airspy_callback, nullptr);
     if (result != AIRSPY_SUCCESS) {
-        LOGE("airspy_start_rx() failed: %d", result);
+        LOGE("airspy_start_rx() failed: %s (%d)", airspy_error_name(static_cast<enum airspy_error>(result)), result);
         // The device stays open: nativeStopRX()/nativeClose() own its lifecycle, and the Kotlin
         // side still holds the pointer.
         g_handoff.unbind(env);

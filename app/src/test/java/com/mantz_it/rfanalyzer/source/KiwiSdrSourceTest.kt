@@ -326,6 +326,22 @@ class KiwiSdrSourceTest {
     }
 
     @Test
+    fun aCloseFromTheServerIsReportedAtOnceWithItsReason() {
+        // a KiwiSDR kicking the client: a close frame, the TCP connection stays until the client answers
+        val server = newServer()
+        val source = newSource(port = server.port)
+        val callback = RecordingCallback()
+        connectAndBringReady(server, callback, source)
+
+        server.sendClose(1000, "kicked")
+
+        assertTrue("onIQSourceError never fired after the server's close", callback.errorLatch.await(2, TimeUnit.SECONDS))
+        assertEquals("Connection closed by server: kicked", callback.lastErrorMessage)
+        Thread.sleep(500)
+        assertEquals(1, callback.errorCount.get())
+    }
+
+    @Test
     fun authRejectionFiresOnIQSourceErrorNotOnIQSourceReady() {
         val server = newServer()
         val source = newSource(port = server.port, password = "wrong")

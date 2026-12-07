@@ -3,6 +3,7 @@ package com.mantz_it.rfanalyzer.digiext.db
 import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
 
 import android.util.Log
+import com.mantz_it.rfanalyzer.util.RateLimitedLogs
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
 import com.mantz_it.rfanalyzer.analyzer.OverloadMonitor
@@ -79,6 +80,9 @@ class DigitalStoreWriter @Inject constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // A bug that throws on every packet of a mode: its first stack trace, then one per 10 s
+    private val errors = RateLimitedLogs(TAG)
+
     // Bounded with an explicit, reported drop rather than BufferOverflow.DROP_OLDEST, so saturation
     // shows as an overload. Reaching the bound at all means the write path is pathologically behind.
     private val queue = Channel<Op>(capacity = QUEUE_CAPACITY)
@@ -128,10 +132,10 @@ class DigitalStoreWriter @Inject constructor(
     private fun rowOf(packet: Interpreted<*, *>): PacketEntity? = try {
         packet.row()
     } catch (e: Exception) {
-        Log.e(TAG, "Could not store a ${packet.spec.mode} packet", e)
+        errors.of("store" to packet.spec.mode).e("Could not store a ${packet.spec.mode} packet", e)
         null
     } catch (e: StackOverflowError) {
-        Log.e(TAG, "Could not store a ${packet.spec.mode} packet", e)
+        errors.of("store" to packet.spec.mode).e("Could not store a ${packet.spec.mode} packet", e)
         null
     }
 
@@ -189,9 +193,9 @@ class DigitalStoreWriter @Inject constructor(
                         try {
                             fold(objects)
                         } catch (e: Exception) {
-                            Log.e(TAG, "Fold failed", e)
+                            errors.of("fold" to op.packet.mode).e("Fold failed (${op.packet.mode})", e)
                         } catch (e: StackOverflowError) {
-                            Log.e(TAG, "Fold failed", e)
+                            errors.of("fold" to op.packet.mode).e("Fold failed (${op.packet.mode})", e)
                         }
                     }
                     if (op.isUpdate) updates += op.packet else packets += op.packet

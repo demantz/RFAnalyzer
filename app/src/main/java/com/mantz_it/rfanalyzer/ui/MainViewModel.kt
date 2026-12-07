@@ -1,10 +1,12 @@
 package com.mantz_it.rfanalyzer.ui
 
+import com.mantz_it.rfanalyzer.LogcatLogger
 import com.mantz_it.rfanalyzer.source.RecordingFileName
 import com.mantz_it.rfanalyzer.source.FileIQSource
 import com.mantz_it.rfanalyzer.source.KiwiSdrSource
 import com.mantz_it.rfanalyzer.location.CountrySource
 import com.mantz_it.rfanalyzer.database.StationFilter
+import com.mantz_it.rfanalyzer.util.LogPrivacy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.merge
@@ -245,7 +247,8 @@ class MainViewModel @Inject constructor(
     val uiActions: SharedFlow<UiAction?> = _uiActions
     sealed class UiAction {
         data object OnStartClicked: UiAction()
-        data object OnStopClicked: UiAction()
+        /** [reason] is for the log. */
+        data class OnStopClicked(val reason: String = "Stop button"): UiAction()
         data object OnAutoscaleClicked: UiAction()
         data object OnShowLogFileClicked: UiAction()
         data class OnSaveLogToFileClicked(val destUri: Uri): UiAction()
@@ -876,7 +879,10 @@ class MainViewModel @Inject constructor(
     // Snackbar Messages (events collected in MainActivity to show snackbar)
     private val _snackbarEvent = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 1)
     val snackbarEvent = _snackbarEvent.asSharedFlow()
-    fun showSnackbar(snackbarEvent: SnackbarEvent) { _snackbarEvent.tryEmit(snackbarEvent) }
+    fun showSnackbar(snackbarEvent: SnackbarEvent) {
+        Log.i(TAG, "snackbar: ${snackbarEvent.message}") // what the user saw, for a support log
+        _snackbarEvent.tryEmit(snackbarEvent)
+    }
 
     // A StateFlow to hold the list of log content
     private val _logContent = MutableStateFlow<List<String>>(listOf("nothing loaded yet"))
@@ -1077,7 +1083,7 @@ class MainViewModel @Inject constructor(
     // tune paths call it too, and sourceTabActions can't reference itself in its initializer.
     private fun onStartStopClicked() {
         if (appStateRepository.analyzerRunning.value || appStateRepository.analyzerStartPending.value) {
-            sendActionToUi(UiAction.OnStopClicked)
+            sendActionToUi(UiAction.OnStopClicked())
 
             // Show FOSS Donation Dialog (when the user presses Stop after a certain interval of app usage has passed):
             if (BuildConfig.IS_FOSS) {
@@ -1511,7 +1517,7 @@ class MainViewModel @Inject constructor(
         modeSheetStations = modeSheetStations,
         onDigitalTrialClicked = ::showTrialInfo,
         onDigitalAction = ::onDigitalAction,
-        onQuickStop = { if (appStateRepository.analyzerRunning.value || appStateRepository.analyzerStartPending.value) sendActionToUi(UiAction.OnStopClicked) },
+        onQuickStop = { if (appStateRepository.analyzerRunning.value || appStateRepository.analyzerStartPending.value) sendActionToUi(UiAction.OnStopClicked("Digital tab's stop")) },
         onOverloadHelpClicked = ::openOverloadHelp,
         onOpenManual = ::openManual,
     )
@@ -1614,7 +1620,7 @@ class MainViewModel @Inject constructor(
             }
             if(appStateRepository.analyzerRunning.value) {
                 Log.i(TAG, "recordingScreenActions.onPlay: Stopping analyzer")
-                sendActionToUi(UiAction.OnStopClicked)  // stop current analyzer
+                sendActionToUi(UiAction.OnStopClicked("playing a recording"))  // stop current analyzer
                 Log.i(TAG, "recordingScreenActions.onPlay: Start playing in 2 seconds...")
                 viewModelScope.launch {
                     delay(2000)  // delay for 2 seconds to give the analyzer time to shut down properly
@@ -1746,11 +1752,13 @@ class MainViewModel @Inject constructor(
                 // after it, stops here.
                 if (appStateRepository.demodulationMode.value.isDigitalExtension) {
                     if (!appStateRepository.digitalFeaturesUnlocked.value) {
-                        sendActionToUi(UiAction.OnStopClicked)
+                        Log.i(TAG, "Digital trial used up (${appStateRepository.digitalTrialUsedSeconds.value} s used, license ${appStateRepository.license.value}) - stopping")
+                        sendActionToUi(UiAction.OnStopClicked("digital trial used up"))
                         showDigitalTrialEndedDialog()
                     }
                 } else if (!appStateRepository.isLicensed.value && appStateRepository.isAppUsageTimeUsedUp.value) {
-                    sendActionToUi(UiAction.OnStopClicked)
+                    Log.i(TAG, "Trial used up (${appStateRepository.appUsageTimeInSeconds.value} s used, license ${appStateRepository.license.value}) - stopping")
+                    sendActionToUi(UiAction.OnStopClicked("trial used up"))
                     showUsageTimeUsedUpDialog()
                 }
             }
@@ -2038,7 +2046,7 @@ class MainViewModel @Inject constructor(
             sampleRate = parsed.sampleRate?.takeIf { it in 1..FileIQSource.MAX_SAMPLE_RATE } ?: sampleRate
             timestamp = parsed.startTimeMs ?: timestamp
         }
-        Log.i(TAG, "setFilesourceUri: [uri=$uri] [filename=$filename] [fileFormat=$fileFormat] [frequency=$frequency] [sampleRate=$sampleRate]")
+        Log.i(TAG, "setFilesourceUri: [uri=${LogPrivacy.uri(uri, filename)}] [fileFormat=$fileFormat] [frequency=$frequency] [sampleRate=$sampleRate]")
         appStateRepository.sourceType.set(SourceType.FILESOURCE)
         appStateRepository.filesourceUri.set(uri)
         appStateRepository.filesourceFilename.set(filename ?: uri)
@@ -2048,14 +2056,15 @@ class MainViewModel @Inject constructor(
         appStateRepository.filesourceTimestamp.set(timestamp)
     }
 
-    fun loadLogs(logFile: File) {
+    /** Shows the last lines of the log (LogcatLogger's files in [logDir]). */
+    fun loadLogs(logDir: File) {
         showLoadingIndicator(true)
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val lines = logFile.readLines()
-                _logContent.value = lines
+                _logContent.value = LogcatLogger.readTail(logDir)
             } catch (e: Exception) {
-                _logContent.value = listOf("Error loading log file: ${e.message}")
+                Log.e(TAG, "loadLogs: $e")
+                _logContent.value = listOf("Error loading log file: $e")
             } finally {
                 showLoadingIndicator(false)
             }
@@ -2110,7 +2119,7 @@ class MainViewModel @Inject constructor(
                 downloadState.set(DownloadState.Idle)
                 throw e // <- MUST rethrow (for smooth cancellation)
             } catch (e: Exception) {
-                Log.w(TAG, "startStationProviderDownload: Error during Download Job for ${provider.displayName}: ${e.message}")
+                Log.w(TAG, "startStationProviderDownload: Error during Download Job for ${provider.displayName}: $e")
                 stationProviderFailedAt[provider] = System.currentTimeMillis()
                 downloadState.set(DownloadState.Error(e.message ?: "Unknown error"))
             } catch (e: OutOfMemoryError) {
@@ -2146,13 +2155,14 @@ class MainViewModel @Inject constructor(
                 _clockSyncState.value = ClockSyncState.InProgress
                 val measurement = SntpClient.measure()
                 ClockCorrection.offsetMs = measurement.offsetMs
+                Log.i(TAG, "syncClockWithNetworkTime: the clock is off by ${measurement.offsetMs} ms (${measurement.server}, round trip ${measurement.roundTripMs} ms)")
                 _clockSyncState.value = ClockSyncState.Success(measurement.offsetMs, measurement.server)
                 if (showResult) showSnackbar(SnackbarEvent("Clock corrected by ${measurement.offsetMs} ms (${measurement.server})"))
             } catch (e: CancellationException) {
                 _clockSyncState.value = ClockSyncState.Idle
                 throw e // <- MUST rethrow (for smooth cancellation)
             } catch (e: Exception) {
-                Log.w(TAG, "syncClockWithNetworkTime: failed: ${e.message}")
+                Log.w(TAG, "syncClockWithNetworkTime: failed: $e")
                 _clockSyncState.value = ClockSyncState.Error(e.message ?: "Unknown error")
                 if (showResult) showSnackbar(SnackbarEvent("Time sync failed: ${e.message ?: "Unknown error"}"))
             } finally {

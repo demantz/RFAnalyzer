@@ -135,6 +135,12 @@ class DigitalExtensionConnection(
         private set
     private val _connectionState = MutableStateFlow(ExtensionConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ExtensionConnectionState> = _connectionState.asStateFlow()
+
+    private fun setConnectionState(state: ExtensionConnectionState) {
+        val old = _connectionState.value
+        if (old != state) Log.i(TAG, "connection: $old -> $state")
+        _connectionState.value = state
+    }
     private var control: IDigitalExtensionService? = null
     private var iqSharedMemoryOutputReader: IqSharedMemoryRingReader? = null
     private var iqSharedMemoryInputWriter: IqSharedMemoryRingWriter? = null
@@ -161,7 +167,7 @@ class DigitalExtensionConnection(
                 // silence after a real one is caught by AnalyzerService's watchdog within seconds.
                 Event.Type.STOPPED -> { stoppedSignal?.complete(Unit) }
                 Event.Type.ERROR -> {
-                    Log.d(TAG, "onEvent: ERROR: $event")
+                    Log.w(TAG, "onEvent: ERROR from the extension: $event")
                     // TODO: not wired to connectionState. The extension crashes rather than sending
                     // ERROR, and onServiceDisconnected/onBindingDied catch that.
                 }
@@ -209,7 +215,7 @@ class DigitalExtensionConnection(
         }
         if (!isDigitalExtensionPackageInstalled(context)) {
             Log.w(TAG, "bind: Digital Extension package is not installed.")
-            _connectionState.value = ExtensionConnectionState.NOT_INSTALLED
+            setConnectionState(ExtensionConnectionState.NOT_INSTALLED)
             return false
         }
         // Checked at every bind, not only at the first: the package may have been replaced since
@@ -217,7 +223,7 @@ class DigitalExtensionConnection(
         // with this app's key.
         if (!isSignedLikeThisApp(context)) {
             Log.e(TAG, "bind: the installed extension is signed with another key")
-            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
+            setConnectionState(ExtensionConnectionState.NOT_PERMITTED)
             return false
         }
         Log.d(TAG, "bind: Binding to Digital Extension Service...")
@@ -230,15 +236,15 @@ class DigitalExtensionConnection(
         val ret = try {
             context.bindService(intent, this, Context.BIND_AUTO_CREATE)
         } catch (e: SecurityException) {
-            Log.e(TAG, "bind: not permitted - the extension is signed with another key: ${e.message}")
-            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
+            Log.e(TAG, "bind: not permitted - the extension is signed with another key: $e")
+            setConnectionState(ExtensionConnectionState.NOT_PERMITTED)
             return false
         }
         Log.d(TAG, "bind: bindService() = $ret")
         bound = ret
         lastBindMs = System.currentTimeMillis()
         if (!ret) {
-            _connectionState.value = ExtensionConnectionState.DISCONNECTED
+            setConnectionState(ExtensionConnectionState.DISCONNECTED)
         }
         return ret
     }
@@ -252,7 +258,7 @@ class DigitalExtensionConnection(
         context.unbindService(this)
         bound = false
         control = null
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     /**
@@ -294,17 +300,17 @@ class DigitalExtensionConnection(
         control = null
         if (bound) safeUnbindService()
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     /** Called by the reconnect loop right before it starts retrying. */
     fun markReconnecting() {
-        _connectionState.value = ExtensionConnectionState.RECONNECTING
+        setConnectionState(ExtensionConnectionState.RECONNECTING)
     }
 
     /** Called by the reconnect loop once its retry budget is exhausted. */
     fun markUnavailable() {
-        _connectionState.value = ExtensionConnectionState.UNAVAILABLE
+        setConnectionState(ExtensionConnectionState.UNAVAILABLE)
     }
 
     /**
@@ -313,7 +319,7 @@ class DigitalExtensionConnection(
      * actually bound (unbind() already transitions state correctly in that case).
      */
     fun markIdle() {
-        if (!bound) _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        if (!bound) setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     // Best-effort: releases the binding on the framework side, so a later bind() with this
@@ -330,7 +336,7 @@ class DigitalExtensionConnection(
         if (name.packageName != SERVICE_PACKAGE || !isSignedLikeThisApp(context)) {
             Log.e(TAG, "onServiceConnected: $name is not the extension signed with this app's key")
             unbind()
-            _connectionState.value = ExtensionConnectionState.NOT_PERMITTED
+            setConnectionState(ExtensionConnectionState.NOT_PERMITTED)
             return
         }
         try {
@@ -344,11 +350,11 @@ class DigitalExtensionConnection(
                     ExtensionConnectionState.VERSION_MISMATCH_UPDATE_EXTENSION
                 control = null
                 unbind() // don't attempt to use an incompatible connection; no auto-retry, this needs a user update
-                _connectionState.value = mismatchState // unbind() above resets to DISCONNECTED - override with the more specific state
+                setConnectionState(mismatchState) // unbind() above resets to DISCONNECTED - override with the more specific state
                 return
             }
 
-            Log.d(TAG, "onServiceConnected: version=$remoteVersion")
+            Log.i(TAG, "onServiceConnected: RFA Digital ${digitalExtensionVersionName(context)}, IPC protocol $remoteVersion")
             control!!.registerEventCallback(eventCallback)
 
             val shmInput = control!!.initIqSharedMemoryInput()
@@ -365,8 +371,7 @@ class DigitalExtensionConnection(
             val startSuccess = control!!.start()
             if (startSuccess) {
                 lastSignOfLifeMs = System.currentTimeMillis()
-                _connectionState.value = ExtensionConnectionState.CONNECTED
-                Log.d(TAG, "onServiceConnected: Digital Extension started! (start() == true)")
+                setConnectionState(ExtensionConnectionState.CONNECTED)
             } else {
                 Log.w(TAG, "onServiceConnected: start() failed!")
                 control = null
@@ -378,7 +383,7 @@ class DigitalExtensionConnection(
             Log.e(TAG, "onServiceConnected: ${e.javaClass.simpleName} while setting up connection: ${e.message}")
             control = null
             bound = false
-            _connectionState.value = ExtensionConnectionState.DISCONNECTED
+            setConnectionState(ExtensionConnectionState.DISCONNECTED)
             safeUnbindService()
         }
     }
@@ -387,14 +392,14 @@ class DigitalExtensionConnection(
         Log.d(TAG, "onServiceDisconnected")
         control = null
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
     }
 
     override fun onBindingDied(name: ComponentName?) {
         Log.w(TAG, "onBindingDied")
         control = null
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
         safeUnbindService()
     }
 
@@ -442,11 +447,12 @@ class DigitalExtensionConnection(
         iqSharedMemoryOutputReader = null
         control = null
         bound = false
-        _connectionState.value = ExtensionConnectionState.DISCONNECTED
+        setConnectionState(ExtensionConnectionState.DISCONNECTED)
         safeUnbindService()
     }
 
     fun setDigitalDemodulationConfiguration(configuration: DigitalDemodulationConfiguration) {
+        if (configuration != digitalDemodulationConfiguration) Log.i(TAG, "configuration: ${configuration.demodulationParams}, audio ${if (configuration.enableAudioOutput) "on" else "off"}")
         digitalDemodulationConfiguration = configuration
         try {
             control?.setConfiguration(configuration)
@@ -454,7 +460,7 @@ class DigitalExtensionConnection(
             Log.w(TAG, "setDigitalDemodulationConfiguration: ${e.javaClass.simpleName}: ${e.message}")
             control = null
             bound = false
-            _connectionState.value = ExtensionConnectionState.DISCONNECTED
+            setConnectionState(ExtensionConnectionState.DISCONNECTED)
             safeUnbindService()
         }
     }

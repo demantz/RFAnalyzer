@@ -46,7 +46,7 @@ class Resampler(
         return try {
             outputQueue.poll(timeout.toLong(), TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
-            Log.e(LOGTAG, "getPacket: Interrupted while waiting on queue")
+            Log.d(LOGTAG, "getResampledPacket: interrupted (the demodulator stops)")
             null
         }
     }
@@ -73,7 +73,7 @@ class Resampler(
             val inputSamples: SamplePacket = try {
                 inputQueue.poll(1000, TimeUnit.MILLISECONDS) ?: continue
             } catch (e: InterruptedException) {
-                Log.e(LOGTAG, "run: Interrupted while waiting on input queue! stop.")
+                Log.i(LOGTAG, "run: interrupted while waiting on the input queue - stopping")
                 stopRequested = true
                 break
             }
@@ -119,7 +119,7 @@ class Resampler(
                         break // the input packet is returned below (once)
                     } else packet
                 } catch (e: InterruptedException) {
-                    Log.e(LOGTAG, "run: Interrupted while waiting on output return queue! stop.")
+                    Log.i(LOGTAG, "run: interrupted while waiting on the output return queue - stopping")
                     stopRequested = true
                     break
                 }

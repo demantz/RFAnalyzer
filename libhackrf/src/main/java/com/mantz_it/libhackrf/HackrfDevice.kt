@@ -31,6 +31,12 @@ class HackrfDevice private constructor(private var nativeDevicePtr: Long) : Samp
         @JvmStatic
         external fun getLibraryVersionString(): String?
 
+        @JvmStatic
+        private external fun nativeErrorName(error: Int): String
+
+        /** The name of a hackrf_error code, e.g. "HACKRF_ERROR_LIBUSB". */
+        fun errorName(error: Int): String = nativeErrorName(error)
+
         fun open(fd: Int): Pair<HackrfDevice?, Int?> {
             val result = nativeOpenFd(fd)
             // A negative hackrf_error on failure, else the device pointer - which can be negative
@@ -51,6 +57,8 @@ class HackrfDevice private constructor(private var nativeDevicePtr: Long) : Samp
 
     // native functions
     private external fun nativeVersionStringRead(nativePtr: Long): String?
+    private external fun nativeDeviceInfo(nativePtr: Long): String?
+    private external fun nativeM0State(nativePtr: Long): LongArray?
     private external fun nativeIsStreaming(nativePtr: Long): Boolean
     private external fun nativeClose(nativePtr: Long): Int
     private external fun nativeSetLnaGain(nativePtr: Long, gain: Int): Int
@@ -77,6 +85,20 @@ class HackrfDevice private constructor(private var nativeDevicePtr: Long) : Samp
             return null
         }
         return nativeVersionStringRead(nativeDevicePtr)
+    }
+
+    /** The board's name ("HackRF One", "HackRF Pro") and the rest the log needs: board ID and
+     *  revision, firmware, USB API version. Null if the device is closed. */
+    fun getDeviceInfo(): Pair<String, String>? {
+        if (nativeDevicePtr == 0L) return null
+        val info = nativeDeviceInfo(nativeDevicePtr) ?: return null
+        return Pair(info.substringBefore('|'), info.substringAfter('|'))
+    }
+
+    /** The state of the firmware's sample loop (USB API 1.06 and later), null if closed. */
+    fun getM0State(): M0State? {
+        if (nativeDevicePtr == 0L) return null
+        return M0State.of(nativeM0State(nativeDevicePtr) ?: return null)
     }
 
     override fun isStreaming(): Boolean {

@@ -313,7 +313,7 @@ Java_com_mantz_1it_libairspyhf_AirspyHFDevice_nativeSetFrequency(
         return AIRSPYHF_ERROR;
     }
     uint32_t freq = static_cast<uint32_t>(freq_hz);
-    LOGI("Setting frequency to %u Hz for device %p", freq, device);
+    // Not logged on success: every retune (dragging the spectrum) comes through here.
     int result = airspyhf_set_freq(device, freq);
     if (result != AIRSPYHF_SUCCESS) {
         LOGE("Failed to set frequency, error: %d", result);

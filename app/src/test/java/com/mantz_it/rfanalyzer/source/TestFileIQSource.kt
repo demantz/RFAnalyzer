@@ -76,6 +76,7 @@ class TestFileIQSource {
         }
         assertTrue("3 packets of 50 ms take their time", (System.nanoTime() - t0) / 1_000_000 >= 140)
         assertNull(source.getPacket(1000)) // the half packet at the end is not played
+        assertNull(source.getPacket(1000)) // asked again before the stop arrives: reported once
         assertEquals(listOf("End of File"), errors)
         assertTrue(source.close())
     }
@@ -92,6 +93,18 @@ class TestFileIQSource {
         source.mixPacketIntoSamplePacket(again, samplePacket, 7_100_000L)
         assertEquals(start, samplePacket.timestamp)
         assertTrue(errors.isEmpty())
+        source.close()
+    }
+
+    @Test
+    fun aRepeatedFileShorterThanAPacketIsReportedOnceInsteadOfRewoundForever() {
+        val file = tmp.newFile("tiny.cu8").apply { writeBytes(ByteArray(1000)) } // a packet is 4800 bytes
+        val source = FileIQSource()
+        source.init(fileUri(file), mock(ContentResolver::class.java), 48_000, 7_100_000L, true, FilesourceFileFormat.RTLSDR, start)
+        source.open(mock(Context::class.java), callback)
+        source.startSampling()
+        repeat(3) { assertNull(source.getPacket(1000)) }
+        assertEquals(listOf("The file is too short to play (less than 2400 samples)"), errors)
         source.close()
     }
 

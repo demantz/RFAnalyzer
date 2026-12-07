@@ -77,9 +77,10 @@ RTLSDR_API int rtlsdr_open_fd(int fd, rtlsdr_dev_t **dev);
 /*!
  * Check whether the given device's USB manufacturer/product strings match
  * (e.g. to detect an RTL-SDR Blog V4: manufact_check="RTLSDRBlog",
- * product_check="Blog V4"). Already used internally by rtlsdr_open()/
- * rtlsdr_open_fd() to select the V4's 28.8 MHz tuner crystal, exposed here
- * as public API so callers can also make this same determination themselves.
+ * product_check="Blog V4"; the V4L: "Blog V4L"). Already used internally to
+ * select the V4's 28.8 MHz tuner crystal and the V4/V4L's HF upconversion and
+ * input switching, exposed here as public API so callers can also make this
+ * same determination themselves.
  *
  * \param dev the device handle given by rtlsdr_open() or rtlsdr_open_fd()
  * \param manufact_check manufacturer string to compare against

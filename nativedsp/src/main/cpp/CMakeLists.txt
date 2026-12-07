@@ -10,6 +10,7 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
 
 add_library(${CMAKE_PROJECT_NAME} SHARED
         nativedsp.cpp
+        native_stderr.cpp
         pffft.c
         rational_resampler.c
         iq_byte_mixer.c

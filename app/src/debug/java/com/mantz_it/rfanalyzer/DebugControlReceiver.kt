@@ -18,7 +18,8 @@ import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
  *
  *   adb shell am broadcast -n com.mantz_it.rfanalyzer/.DebugControlReceiver \
  *       --es set "fftSize=32768,manualFftSizeEnabled=true" --es get "sourceSampleRate" \
- *       --es cmd start|stop|overload --es stats on|off --es probe "97300000,200000" \
+ *       --es cmd start|stop|overload|crash|recordStart|recordStop|basebandStart|basebandStop|exportLog \
+ *       --es stats on|off --es probe "97300000,200000" \
  *       --es record "name,ms"
  *
  * `cmd overload` reports one missed deadline to the OverloadMonitor, so the overload notice can be
@@ -76,8 +77,20 @@ class DebugControlReceiver : BroadcastReceiver() {
                     Log.i(TAG, "start: ${s.startAnalyzer()}")
                 }
             }
-            "stop" -> AnalyzerService.instance?.stopAnalyzer().also { Log.i(TAG, "stop") }
+            "stop" -> AnalyzerService.instance?.stopAnalyzer("DebugControlReceiver").also { Log.i(TAG, "stop") }
             "overload" -> OverloadMonitor.reportMissedDeadline("debug").also { Log.i(TAG, "overload") }
+            // the app's own recordings (stored in the Recordings list like one started in the UI)
+            "recordStart" -> AnalyzerService.instance?.startRecording()
+            "recordStop" -> AnalyzerService.instance?.stopRecording("DebugControlReceiver")
+            "basebandStart" -> AnalyzerService.instance?.startBasebandRecording()
+            "basebandStop" -> AnalyzerService.instance?.stopBasebandRecording("DebugControlReceiver")
+            // the log as Share log file exports it (with the settings appendix), adb pull-able
+            "exportLog" -> java.io.File(context.getExternalFilesDir(null), "log_export.txt").let { file ->
+                file.outputStream().use { LogcatLogger.exportTo(context.filesDir, it, asr.nonDefaultSettings(), "settings that differ from their defaults") }
+                Log.i(TAG, "exportLog: ${file.absolutePath} ${file.length()} bytes")
+            }
+            // an uncaught exception in a background thread (the log file's crash handler)
+            "crash" -> Thread({ throw IllegalStateException("debug crash (DebugControlReceiver)") }, "DebugCrash").start()
         }
         intent.getStringExtra("record")?.let { arg ->
             // record=name,ms : raw source packets into <external files dir>/name (adb pull-able)

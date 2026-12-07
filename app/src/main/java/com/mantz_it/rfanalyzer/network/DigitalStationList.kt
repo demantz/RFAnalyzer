@@ -100,7 +100,7 @@ object DigitalStationList {
     private fun decode(bytes: ByteArray): StationListFile? = try {
         json.decodeFromString(StationListFile.serializer(), bytes.decodeToString())
     } catch (e: Exception) {
-        Log.w(TAG, "parse: not a station list: ${e.message}")
+        Log.w(TAG, "parse: not a station list: $e")
         null
     }
 

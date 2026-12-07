@@ -5,6 +5,7 @@ import android.util.Log
 import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.analyzer.OverloadMonitor
 import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
+import com.mantz_it.rfanalyzer.util.RateLimitedLogs
 import com.mantz_it.rfanalyzer_ipc.SamplePacket
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -16,6 +17,7 @@ import okio.ByteString.Companion.encodeUtf8
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -129,6 +131,14 @@ class KiwiSdrSource(
 
     private val converter = Signed16BitIQConverter()
 
+    // For the log: the stream's statistics (counted on OkHttp's reader thread), when the
+    // connection began, the server's version, frames dropped, malformed frames (rate-limited)
+    private val streamStats = StreamStats()
+    private var openedAtMs = 0L
+    private var versionMajor: String? = null
+    private val droppedFrames = AtomicLong(0)
+    private val frameWarnings = RateLimitedLogs(TAG)
+
     private var streamSampleRate: Int = DEFAULT_SAMPLE_RATE
     private var tunedFrequency: Long = 0L
     /** The receiver's bandwidth, reported by the server. */
@@ -183,6 +193,13 @@ class KiwiSdrSource(
             return false
         }
         // Kept from here, not only from onOpen: a Stop while connecting must be able to cancel it
+        openedAtMs = System.currentTimeMillis()
+        versionMajor = null
+        droppedFrames.set(0)
+        streamStats.start()
+        // never the password itself
+        Log.i(TAG, "open: $scheme://$host:$port, TLS ${if (useTls) "on" else "off"}, password ${if (effectivePassword.isNotEmpty()) "set" else "not set"}" +
+                (if (!useTls && password.isNotEmpty()) " (configured, but only sent over TLS)" else ""))
         webSocket = client.newWebSocket(request, KiwiWebSocketListener())
         return true
     }
@@ -190,6 +207,7 @@ class KiwiSdrSource(
     override fun isOpen(): Boolean = isReady
 
     override fun close(): Boolean {
+        if (webSocket != null || isReady) Log.i(TAG, "close: ${phase()} after ${System.currentTimeMillis() - openedAtMs} ms: ${streamSummary()}")
         converter.close()
         stopRequested = true
         stopKeepalive()
@@ -278,6 +296,16 @@ class KiwiSdrSource(
     private fun serverText(text: String?): String =
         text.orEmpty().map { if (it.isISOControl()) ' ' else it }.joinToString("").trim().take(MAX_SERVER_TEXT_CHARS)
 
+    /** Where the connection is: for the log lines of a failure or close. */
+    private fun phase() = when {
+        isReady -> "streaming"
+        connected -> "in the handshake"
+        else -> "connecting"
+    }
+
+    private fun streamSummary(): String = streamStats.summary(streamSampleRate, 4) +
+            (droppedFrames.get().takeIf { it > 0 }?.let { ", $it frames dropped (the app fell behind)" } ?: "")
+
     private fun reportError(message: String) {
         callback?.onIQSourceError(this, message) ?: Log.e(TAG, "reportError: no callback ($message)")
     }
@@ -353,7 +381,10 @@ class KiwiSdrSource(
                 return
             }
             this@KiwiSdrSource.webSocket = webSocket
-            Log.i(TAG, "onOpen: connected to $host:$port")
+            val url = response.request.url
+            Log.i(TAG, "onOpen: connected to $host:$port after ${System.currentTimeMillis() - openedAtMs} ms " +
+                    "(HTTP ${response.code}, ${response.protocol}${if (url.host != host || url.port != port) ", redirected to ${url.host}:${url.port}" else ""}" +
+                    "${if (url.isHttps) ", TLS" else ""})")
             // The password only over the connection actually made with TLS, whatever was configured.
             val password = if (response.request.url.isHttps) effectivePassword else ""
             webSocket.sendCommand("SET auth t=kiwi p=$password")
@@ -375,11 +406,14 @@ class KiwiSdrSource(
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            Log.e(TAG, "onFailure: " + t.message)
             if (stopRequested) { // the user stopped (a cancelled connect fails here): nothing to report
+                Log.i(TAG, "onFailure after a stop request: $t")
                 this@KiwiSdrSource.webSocket = null
                 return
             }
+            Log.e(TAG, "onFailure ${phase()} after ${System.currentTimeMillis() - openedAtMs} ms: $t" +
+                    (response?.let { " (HTTP ${it.code} ${serverText(it.message)})" } ?: "") +
+                    (if (isReady) "; ${streamSummary()}" else ""))
             val wasReady = isReady
             stopRequested = true
             stopKeepalive()
@@ -391,8 +425,21 @@ class KiwiSdrSource(
             )
         }
 
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            // The server closes (a kick, its inactivity or time limit): reported at once, and the
+            // close answered - OkHttp calls onClosed only after this side's close.
+            if (!stopRequested) {
+                Log.w(TAG, "onClosing: the server closes the connection ${phase()}: code=$code reason=${serverText(reason)}" +
+                        (if (isReady) "; ${streamSummary()}" else ""))
+                stopRequested = true
+                stopKeepalive()
+                reportError("Connection closed by server: ${serverText(reason)}")
+            }
+            webSocket.close(1000, null)
+        }
+
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            Log.i(TAG, "onClosed: code=$code reason=$reason")
+            Log.i(TAG, "onClosed: code=$code reason=${serverText(reason)}")
             if (!stopRequested) {
                 stopRequested = true
                 stopKeepalive()
@@ -417,7 +464,10 @@ class KiwiSdrSource(
 
     private fun handleMsgParam(ws: WebSocket, name: String, value: String?) {
         when (name) {
+            "version_maj" -> versionMajor = value
+            "version_min" -> Log.i(TAG, "handleMsgParam: KiwiSDR version ${serverText(versionMajor)}.${serverText(value)}")
             "too_busy" -> {
+                Log.w(TAG, "handleMsgParam: too_busy=${serverText(value)}")
                 stopRequested = true
                 reportError("KiwiSDR at $host:$port has no free channel slots")
             }
@@ -425,11 +475,13 @@ class KiwiSdrSource(
                 // Sent on every connection as a routine status field - "0" means no problem.
                 // Only non-zero codes (bad password, IP already connected, etc.) are errors.
                 if (value != null && value != "0") {
+                    Log.w(TAG, "handleMsgParam: badp=${serverText(value)} (password set: ${effectivePassword.isNotEmpty()})")
                     stopRequested = true
                     reportError("KiwiSDR authentication failed (bad password or channel restricted, code=${serverText(value)})")
                 }
             }
             "down" -> {
+                Log.w(TAG, "handleMsgParam: down=${serverText(value)}")
                 stopRequested = true
                 reportError("KiwiSDR server at $host:$port is down")
             }
@@ -474,7 +526,7 @@ class KiwiSdrSource(
         val tag = if (bytes.size >= 3) String(bytes, 0, 3, Charsets.US_ASCII) else "?"
         if (bytes.size < 3 || tag != "SND") return
         if (bytes.size < 3 + SND_HEADER_SIZE) {
-            Log.w(TAG, "handleBinaryMessage: SND frame too short (${bytes.size} bytes)")
+            frameWarnings.of("short").w("handleBinaryMessage: SND frame too short (${bytes.size} bytes)")
             return
         }
 
@@ -485,13 +537,13 @@ class KiwiSdrSource(
         }
         if (flags and SND_FLAG_COMPRESSED != 0) {
             // compression=0 is requested; ADPCM frames of a server that ignores it aren't decoded.
-            Log.w(TAG, "handleBinaryMessage: received unexpected compressed SND frame, dropping")
+            frameWarnings.of("compressed").w("handleBinaryMessage: received unexpected compressed SND frame, dropping")
             return
         }
 
         val payloadStart = 3 + SND_HEADER_SIZE
         if (bytes.size - payloadStart <= GPS_HEADER_SIZE) {
-            Log.w(TAG, "handleBinaryMessage: SND payload too short for GPS header + samples")
+            frameWarnings.of("payload").w("handleBinaryMessage: SND payload too short for GPS header + samples")
             return
         }
         val sampleStart = payloadStart + GPS_HEADER_SIZE
@@ -519,15 +571,18 @@ class KiwiSdrSource(
             }
             queue = newQueue
             returnQueue = newReturnQueue
+            Log.i(TAG, "handleBinaryMessage: first IQ frame ${System.currentTimeMillis() - openedAtMs} ms after the open: " +
+                    "$sampleByteCount sample bytes (${sampleByteCount / 4} samples) at $streamSampleRate Sps")
             isReady = true
             callback?.onIQSourceReady(this@KiwiSdrSource)
         }
 
         if (sampleByteCount != packetSize) {
-            Log.w(TAG, "handleBinaryMessage: unexpected SND payload size $sampleByteCount (expected $packetSize), dropping frame")
+            frameWarnings.of("size").w("handleBinaryMessage: unexpected SND payload size $sampleByteCount (expected $packetSize), dropping frame")
             return
         }
 
+        streamStats.onPacket(sampleByteCount)
         val buffer = returnQueue?.poll() ?: ByteArray(packetSize)
         val gpsTimestamp = gpsTimestampMs(bytes, payloadStart, ClockCorrection.now())
         if (gpsTimestamp != null) gpsTimestamps[buffer] = gpsTimestamp else gpsTimestamps.remove(buffer)
@@ -544,6 +599,7 @@ class KiwiSdrSource(
         if (queue?.offer(buffer) == false) {
             // The app isn't taking packets as fast as the server sends them: this frame is lost.
             GlobalPerformanceData.incrementCounter("source.droppedPackets")
+            if (droppedFrames.incrementAndGet() == 1L) Log.w(TAG, "handleBinaryMessage: the app isn't taking the frames as fast as they come - dropping")
             if (streamSampleRate > 0) OverloadMonitor.reportLoss("Source", (sampleByteCount / 4) * 1_000_000_000L / streamSampleRate)
             gpsTimestamps.remove(buffer)
             returnQueue?.offer(buffer)

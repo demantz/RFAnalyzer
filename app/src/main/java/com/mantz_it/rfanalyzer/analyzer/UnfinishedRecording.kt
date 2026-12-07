@@ -116,6 +116,7 @@ object UnfinishedRecordings {
             val file = File(dir, name)
             if (!file.exists()) return@mapNotNull null
             if (file.length() == 0L) {
+                Log.i(TAG, "find: $name is empty - deleted")
                 delete(file)
                 return@mapNotNull null
             }
@@ -125,7 +126,10 @@ object UnfinishedRecordings {
                 val endMs = file.lastModified()
                 guessed.copy(date = endMs - guessed.toRecording(file, file.length()).durationMs())
             }
-            UnfinishedRecording(file, details.toRecording(file, file.length()), isBaseband, detailsKnown = stored != null)
+            UnfinishedRecording(file, details.toRecording(file, file.length()), isBaseband, detailsKnown = stored != null).also {
+                Log.i(TAG, "find: unfinished recording $name, ${file.length()} bytes, last written " +
+                        "${(System.currentTimeMillis() - file.lastModified()) / 60_000} min ago, details ${if (stored != null) "stored" else "guessed"}")
+            }
         }
 
     /**
@@ -139,11 +143,15 @@ object UnfinishedRecordings {
             .map { n -> File(dir, if (n == 1) name else name.substringBeforeLast('.') + "_$n." + name.substringAfterLast('.')) }
             .first { !it.exists() }
         val kept = if (unfinished.file.renameTo(target)) target else unfinished.file
+        Log.i(TAG, "keep: ${unfinished.file.name} kept as ${kept.name}")
         deleteDetails(unfinished.file)
         return unfinished.recording.copy(filePath = kept.absolutePath)
     }
 
-    fun delete(unfinished: UnfinishedRecording) = delete(unfinished.file)
+    fun delete(unfinished: UnfinishedRecording) {
+        Log.i(TAG, "delete: ${unfinished.file.name} deleted by the user")
+        delete(unfinished.file)
+    }
 
     private fun delete(file: File) {
         file.delete()

@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.analyzer
 
 import com.mantz_it.rfanalyzer.source.LocalNetworkAccess
+import android.media.AudioManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
@@ -9,6 +10,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
 import android.os.Binder
+import android.os.PowerManager
+import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
@@ -20,7 +23,6 @@ import com.mantz_it.rfanalyzer.source.ClockCorrection
 import com.mantz_it.rfanalyzer.source.FileIQSource
 import com.mantz_it.rfanalyzer.source.HackrfSource
 import com.mantz_it.rfanalyzer.source.IQSourceInterface
-import com.mantz_it.rfanalyzer.LogcatLogger
 import com.mantz_it.rfanalyzer.R
 import com.mantz_it.rfanalyzer.source.RtlsdrSource
 import com.mantz_it.rfanalyzer.source.RtltcpSource
@@ -39,9 +41,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.drop
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.util.Locale
 import androidx.core.net.toUri
 import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.database.AppStateRepository
@@ -109,6 +114,12 @@ class AnalyzerService : Service() {
     @Volatile
     private var taskRemoved = false
     private var supervisionJob: Job? = null
+    // For the session's STOP line: when it started, and its overloads
+    private var sessionStartedMs = 0L
+    private val overloadLog = OverloadLog()
+    private val healthLog = HealthLog() // one line per minute while running
+    // logSettingChangesWhileRunning(): each watched setting's value at the session's start
+    private val settingSnapshots = ArrayList<() -> Unit>()
 
     var source: IQSourceInterface? = null
         private set
@@ -133,6 +144,8 @@ class AnalyzerService : Service() {
         const val ACTION_STOP_RECORDING = "com.mantz_it.rfanalyzer.analyzer.ACTION_STOP_RECORDING"
         private const val ACTION_USB_SDR_ATTACHED = "com.mantz_it.rfanalyzer.analyzer.ACTION_USB_SDR_ATTACHED"
         private const val EXTRA_SOURCE_TYPE = "com.mantz_it.rfanalyzer.analyzer.EXTRA_SOURCE_TYPE"
+        /** With ACTION_STOP: why, for the log (default: the notification's Stop button). */
+        const val EXTRA_STOP_REASON = "com.mantz_it.rfanalyzer.analyzer.EXTRA_STOP_REASON"
         private const val RECORDING_NOTICE_ID = 2
         private const val USAGE_TIME_PERSIST_SECONDS = 30
         // See checkDigitalExtensionLink()
@@ -170,7 +183,7 @@ class AnalyzerService : Service() {
                 .putExtra(EXTRA_SOURCE_TYPE, sourceType.name))
             true
         } catch (e: IllegalStateException) { // ForegroundServiceStartNotAllowedException
-            Log.w(TAG, "startForUsbSdr: not allowed - ${e.message}")
+            Log.w(TAG, "startForUsbSdr: not allowed - $e")
             false
         }
     }
@@ -242,7 +255,9 @@ class AnalyzerService : Service() {
 
         override fun onIQSourceError(source: IQSourceInterface, message: String) {
             val errorMessage = "Error with Source (${source?.name}): $message"
-            Log.e(TAG, "onIQSourceError: $errorMessage")
+            // a file played to its end is no failure
+            if (source is FileIQSource && message == FileIQSource.END_OF_FILE) Log.i(TAG, "onIQSourceError: $errorMessage")
+            else Log.e(TAG, "onIQSourceError: $errorMessage")
             recordUsbDropout(source)
             sourceFailureReported = true
             // Android 17 lets a connection into the local network just time out without the
@@ -251,7 +266,7 @@ class AnalyzerService : Service() {
                 " - if the server is in your local network, allow RF Analyzer's local network access (app settings: Permissions → Nearby devices)" else ""
             serviceScope.launch {
                 appStateRepository.emitAnalyzerEvent(AppStateRepository.AnalyzerEvent.SourceFailure("Source: $message$hint"))
-                stopAnalyzer()
+                stopAnalyzer("source error: $message")
             }
         }
 
@@ -276,7 +291,7 @@ class AnalyzerService : Service() {
                 appStateRepository.emitAnalyzerEvent(
                     AppStateRepository.AnalyzerEvent.SourceFailure("Streaming stopped unexpectedly (no more samples from source).")
                 )
-            stopAnalyzer()
+            stopAnalyzer("no more samples from the source")
         }
     }
 
@@ -317,10 +332,6 @@ class AnalyzerService : Service() {
         Log.d(TAG, "onCreate: Service created.")
         instance = this
 
-        // Start Logging to file:
-        if(appStateRepository.loggingEnabled.value)
-            LogcatLogger.startLogging(this)
-
         // Load the MeshCore group-channel candidate dictionary off the main thread (used by the
         // app-side LoRa parser, LoraSpec).
         MeshCoreChannelRegistry.init(this)
@@ -354,7 +365,7 @@ class AnalyzerService : Service() {
                 stopRecording()
                 stopBasebandRecording()
                 if (!isBound) {
-                    stopAnalyzer()
+                    stopAnalyzer("Stop recording in the notice (app swiped away)")
                     stopSelf()
                 }
                 return START_NOT_STICKY
@@ -373,10 +384,11 @@ class AnalyzerService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
-                // If the stop action is received from the notification's stop button
-                Log.d(TAG, "onStartCommand: Stop action received from Notification. Stopping service.")
+                // The notification's Stop button, or the app's stop while unbound (EXTRA_STOP_REASON)
+                val reason = intent.getStringExtra(EXTRA_STOP_REASON) ?: "Stop in the notification"
+                Log.d(TAG, "onStartCommand: Stop action received ($reason). Stopping service.")
                 endUsbDropoutWait()
-                stopAnalyzer()
+                stopAnalyzer(reason)
                 if(!isBound)
                     stopSelf() // Stop the service if activity is not connected
                 return START_NOT_STICKY // Ensure the service is not restarted automatically
@@ -394,7 +406,7 @@ class AnalyzerService : Service() {
         super.onDestroy()
         instance = null
         endUsbDropoutWait()
-        stopAnalyzer() // make sure all threads are stopped
+        stopAnalyzer("service destroyed") // make sure all threads are stopped
         // stopAnalyzer() releases the extension in a coroutine of serviceScope, which is cancelled
         // right below, before that coroutine could run: unbind here (the extension shuts down when
         // its last client leaves).
@@ -402,7 +414,6 @@ class AnalyzerService : Service() {
         serviceScope.cancel() // Clean up the coroutine scope
         cancelRecordingNotice()
         Log.d(TAG, "onDestroy: Service destroyed.")
-        LogcatLogger.stopLogging()
     }
 
     /**
@@ -425,7 +436,7 @@ class AnalyzerService : Service() {
         }
         Log.i(TAG, "onTaskRemoved: app swiped away - stopping")
         val wasWaiting = endUsbDropoutWait()
-        if (appStateRepository.analyzerRunning.value) stopAnalyzer()
+        if (appStateRepository.analyzerRunning.value) stopAnalyzer("app swiped away")
         else if (wasWaiting) stopForegroundService()
         stopSelf()
     }
@@ -453,7 +464,7 @@ class AnalyzerService : Service() {
         try {
             NotificationManagerCompat.from(this).notify(RECORDING_NOTICE_ID, notice)
         } catch (e: SecurityException) {
-            Log.w(TAG, "showRecordingNotice: notifications not allowed - ${e.message}")
+            Log.w(TAG, "showRecordingNotice: notifications not allowed - $e")
         }
     }
 
@@ -504,7 +515,7 @@ class AnalyzerService : Service() {
         try {
             NotificationManagerCompat.from(this).notify(1, createNotification(text))
         } catch (e: SecurityException) {
-            Log.w(TAG, "refreshNotification: notifications not allowed - ${e.message}")
+            Log.w(TAG, "refreshNotification: notifications not allowed - $e")
         }
     }
 
@@ -540,10 +551,15 @@ class AnalyzerService : Service() {
 
     /**
      * Will stop the RF Analyzer. This includes shutting down the scheduler (which turns off the
-     * source) and the demodulator if running.
+     * source) and the demodulator if running. [reason] is for the log.
      */
-    fun stopAnalyzer() {
-        Log.i(TAG, "stopAnalyzer")
+    fun stopAnalyzer(reason: String) {
+        if (appStateRepository.analyzerRunning.value)
+            Log.i(TAG, "STOP ($reason) after ${formatDuration(System.currentTimeMillis() - sessionStartedMs)}, ${overloadLog.summary()}")
+        else if (appStateRepository.analyzerStartPending.value || source != null)
+            Log.i(TAG, "stopAnalyzer ($reason) before the analyzer ran")
+        else
+            Log.d(TAG, "stopAnalyzer ($reason): nothing running")
         // Stop the Scheduler if running:
         scheduler?.stopScheduler()
 
@@ -606,7 +622,7 @@ class AnalyzerService : Service() {
      * processing loop.
      */
     fun startAnalyzer() : Boolean {
-        Log.d(TAG, "startAnalyzer")
+        Log.i(TAG, "startAnalyzer: ${appStateRepository.sourceType.value.displayName}")
         // still in the foreground from waiting for a dropped-out SDR: leave it only if starting fails
         val wasWaiting = endUsbDropoutWait()
         sourceFailureReported = false
@@ -623,6 +639,7 @@ class AnalyzerService : Service() {
         // check if the source is open. if not, open it!
         if (!source!!.isOpen()) {
             if (!openSource()) {
+                Log.w(TAG, "startSourceAndScheduler: source could not be opened (${source?.name}) - toast \"Source not available\"")
                 Toast.makeText(this, "Source not available (${source?.name})", Toast.LENGTH_LONG).show()
                 source = null
                 appStateRepository.analyzerStartPending.set(false)
@@ -669,7 +686,7 @@ class AnalyzerService : Service() {
         buildAndStartPipeline()
     } catch (e: OutOfMemoryError) {
         fftProcessor?.releaseUnstarted()
-        stopAnalyzer() // drops what was built
+        stopAnalyzer("out of memory at start") // drops what was built
         Log.e(TAG, "startScheduler: not enough memory for the analyzer (heap limit ${Runtime.getRuntime().maxMemory() / 1_048_576} MB) - stopped", e)
         appStateRepository.emitAnalyzerEvent(AppStateRepository.AnalyzerEvent.OutOfMemory)
         false
@@ -812,7 +829,10 @@ class AnalyzerService : Service() {
         digitalExtensionFailureTimes.clear()
         startForegroundService()
         launchSupervisionCoroutine()
+        sessionStartedMs = System.currentTimeMillis()
+        overloadLog.reset()
         launchOverloadMonitorCoroutine()
+        logSessionStart(askedSampleRate = currentSampleRate)
 
         // Workaround: with manual gain enabled, the RTL-SDR doesn't accept the gain set while it starts - set it again here
         if ((source is RtlsdrSource || source is RtltcpSource) && appStateRepository.rtlsdrManualGainEnabled.value) {
@@ -1008,17 +1028,77 @@ class AnalyzerService : Service() {
 
     private var overloadMonitorJob: Job? = null
 
+    /** One line with what this session runs with - the first thing to read in a user's log. */
+    private fun logSessionStart(askedSampleRate: Int) {
+        settingSnapshots.forEach { it() }
+        val src = source ?: return
+        val asr = appStateRepository
+        val mode = asr.demodulationMode.value
+        val sb = StringBuilder("START: ").append(src.name).append(" (").append(asr.sourceType.value.displayName).append(')')
+            .append(", ").append(src.frequency).append(" Hz, ").append(src.sampleRate).append(" Sps")
+        if (askedSampleRate != src.sampleRate) sb.append(" (asked ").append(askedSampleRate).append(')')
+        sb.append(", FFT ").append(asr.fftSize.value).append(if (asr.manualFftSizeEnabled.value) " (manual)" else " (auto)")
+            .append(" at ").append(asr.waterfallFps.value).append(" fps")
+        if (mode == DemodulationMode.OFF) sb.append(", no demodulation")
+        else {
+            sb.append(", ").append(mode.displayName).append(" at ").append(asr.channelFrequency.value).append(" Hz, width ")
+                .append(asr.channelWidth.value).append(" Hz")
+            if (asr.squelchEnabled.value) sb.append(", squelch +").append(asr.squelchMargin.value).append(" dB")
+            if (mode.isDigitalExtension) sb.append(", RFA Digital ").append(DigitalExtensionConnection.digitalExtensionVersionName(this) ?: "not installed")
+            // "I hear nothing": the app's volume and the phone's media volume
+            sb.append(", volume ").append((asr.audioVolumeLevel.value * 100).toInt()).append(" %")
+            if (asr.audioMuted.value) sb.append(" (muted)")
+            getSystemService(AudioManager::class.java)?.let { am ->
+                sb.append(", media volume ").append(am.getStreamVolume(AudioManager.STREAM_MUSIC)).append('/').append(am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            }
+        }
+        if (asr.enableLowPerformanceMode.value) sb.append(", low-performance mode")
+        Log.i(TAG, sb.toString())
+    }
+
+    private fun formatDuration(ms: Long): String {
+        val s = ms / 1000
+        return when {
+            s < 60 -> "$s s"
+            s < 3600 -> "${s / 60} min ${s % 60} s"
+            else -> "${s / 3600} h ${s / 60 % 60} min"
+        }
+    }
+
     // Closes OverloadMonitor's 1 s window while the analyzer runs (see OverloadMonitor).
     private fun launchOverloadMonitorCoroutine() {
         OverloadMonitor.reset()
+        healthLog.reset()
         overloadMonitorJob?.cancel()
         overloadMonitorJob = serviceScope.launch {
             while (appStateRepository.analyzerRunning.value) {
                 delay(1000)
                 if (!appStateRepository.analyzerRunning.value) break
                 OverloadMonitor.tick()
+                for (line in overloadLog.onTick(OverloadMonitor.state.value, System.currentTimeMillis()))
+                    if (line.startsWith("Overload:")) Log.w(TAG, line) else Log.i(TAG, line)
+                healthLog.onTick(OverloadMonitor.state.value.level, GlobalPerformanceData.getAllLoads(),
+                    GlobalPerformanceData.getAllCounters(), ::environmentDescription)?.let { Log.i(TAG, it) }
             }
         }
+    }
+
+    /** For the health line: the heap, and the phone's thermal status (throttling, Android 10+). */
+    private fun environmentDescription(): String {
+        val rt = Runtime.getRuntime()
+        val heap = "heap ${(rt.totalMemory() - rt.freeMemory()) / 1024 / 1024}/${rt.maxMemory() / 1024 / 1024} MB"
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return heap
+        val thermal = when (getSystemService(PowerManager::class.java)?.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> "none"
+            PowerManager.THERMAL_STATUS_LIGHT -> "light"
+            PowerManager.THERMAL_STATUS_MODERATE -> "MODERATE"
+            PowerManager.THERMAL_STATUS_SEVERE -> "SEVERE"
+            PowerManager.THERMAL_STATUS_CRITICAL -> "CRITICAL"
+            PowerManager.THERMAL_STATUS_EMERGENCY -> "EMERGENCY"
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "SHUTDOWN"
+            else -> "unknown"
+        }
+        return "$heap, thermal $thermal"
     }
 
     private fun launchSupervisionCoroutine() {
@@ -1056,8 +1136,7 @@ class AnalyzerService : Service() {
 
                     // Stop Analyzer after activity is absent for 5 seconds
                     if (secondsSinceActivityStopped > 5 && !appStateRepository.recordingRunning.value && appStateRepository.demodulationMode.value == DemodulationMode.OFF) {
-                        Log.i(TAG, "launchSupervisionCoroutine: Activity was unbound for 5 seconds. Stopping Analyzer..")
-                        stopAnalyzer()
+                        stopAnalyzer("app in the background for 5 s without demodulation or recording")
                     }
 
                     checkDigitalExtensionLink()
@@ -1358,9 +1437,8 @@ class AnalyzerService : Service() {
         val recordingStartedTimestamp = ClockCorrection.now()
         val filename = UnfinishedRecordings.RAW_FILE_NAME
         val filepath = "$RECORDINGS_DIRECTORY/$filename"
-        Log.i(TAG, "startRecording: Opening file $filepath")
         val file = File(this.filesDir, filepath)
-        val bufferedOutputStream = BufferedOutputStream(FileOutputStream(file))
+        val bufferedOutputStream = openRecordingFile(file, "startRecording") ?: return
         var maxRecordingTimeMilliseconds: Long? = null
         var maxRecordingFileSizeBytes: Long? = null
         when(appStateRepository.recordingstopAfterUnit.value) {
@@ -1370,6 +1448,7 @@ class AnalyzerService : Service() {
             StopAfterUnit.SEC -> maxRecordingTimeMilliseconds = appStateRepository.recordingStopAfterThreshold.value*1000L
             StopAfterUnit.MIN -> maxRecordingTimeMilliseconds = appStateRepository.recordingStopAfterThreshold.value*1000L*60L
         }
+        logRecordingStart("startRecording", isBaseband = false, maxRecordingTimeMilliseconds, maxRecordingFileSizeBytes)
         scheduler?.startRecording(
             bufferedOutputStream = bufferedOutputStream,
             onlyWhenSquelchIsSatisfied = appStateRepository.recordOnlyWhenSquelchIsSatisfied.value,
@@ -1385,8 +1464,32 @@ class AnalyzerService : Service() {
         UnfinishedRecordings.writeDetails(file, appStateRepository.recordingDetails(isBaseband = false))
     }
 
-    fun stopRecording() {
-        scheduler?.stopRecording()
+    fun stopRecording(reason: String = "Stop recording button") {
+        Log.i(TAG, "stopRecording ($reason)")
+        scheduler?.stopRecording(reason)
+    }
+
+    /** The recording's file, opened; null (logged, the user told) if it can't be. */
+    private fun openRecordingFile(file: File, caller: String): BufferedOutputStream? = try {
+        BufferedOutputStream(FileOutputStream(file))
+    } catch (e: IOException) {
+        Log.e(TAG, "$caller: cannot open ${file.absolutePath}: $e")
+        appStateRepository.emitAnalyzerEvent(AppStateRepository.AnalyzerEvent.IQSourceInformation("The recording could not start: ${e.message}"))
+        null
+    }
+
+    /** One line with what is recorded: the details stored with it, the limit and the space left. */
+    private fun logRecordingStart(caller: String, isBaseband: Boolean, maxTimeMs: Long?, maxBytes: Long?) {
+        val details = appStateRepository.recordingDetails(isBaseband)
+        val limit = when {
+            maxTimeMs != null -> "${maxTimeMs / 1000} s"
+            maxBytes != null -> "${maxBytes / 1024 / 1024} MB"
+            else -> "none"
+        }
+        Log.i(TAG, "$caller: '${details.name}', ${if (isBaseband) "baseband" else "raw IQ"} ${details.fileFormat}, " +
+                "${details.frequency} Hz at ${details.sampleRate} Sps" +
+                (if (!isBaseband && appStateRepository.recordOnlyWhenSquelchIsSatisfied.value) ", only while the squelch is open" else "") +
+                ", limit $limit, ${String.format(Locale.ROOT, "%.1f", filesDir.usableSpace / 1e9)} GB free")
     }
 
     fun startBasebandRecording() {
@@ -1397,9 +1500,8 @@ class AnalyzerService : Service() {
         val recordingStartedTimestamp = ClockCorrection.now()
         val filename = UnfinishedRecordings.BASEBAND_FILE_NAME
         val filepath = "$RECORDINGS_DIRECTORY/$filename"
-        Log.i(TAG, "startBasebandRecording: Opening file $filepath")
         val file = File(this.filesDir, filepath)
-        val bufferedOutputStream = BufferedOutputStream(FileOutputStream(file))
+        val bufferedOutputStream = openRecordingFile(file, "startBasebandRecording") ?: return
         var maxRecordingTimeMilliseconds: Long? = null
         var maxRecordingFileSizeBytes: Long? = null
         when(appStateRepository.recordingstopAfterUnit.value) {
@@ -1412,6 +1514,7 @@ class AnalyzerService : Service() {
         // set before the demodulator replaces it with the time of the first recorded sample
         appStateRepository.recordingStartedTimestamp.set(recordingStartedTimestamp)
         appStateRepository.recordingStartedElapsedRealtime.set(SystemClock.elapsedRealtime())
+        logRecordingStart("startBasebandRecording", isBaseband = true, maxRecordingTimeMilliseconds, maxRecordingFileSizeBytes)
         demodulator?.startBasebandRecording(
             bufferedOutputStream = bufferedOutputStream,
             maxRecordingTime = maxRecordingTimeMilliseconds,
@@ -1437,16 +1540,30 @@ class AnalyzerService : Service() {
         val target = File(file.parentFile, recording.calculateFileName(isBaseband = isBaseband))
         recordingStoreScope.launch {
             val renamed = renameRecordingFile(file, target)
-            val stored = recordingDao.get(recordingDao.insert(recording.copy(filePath = (if (renamed) target else file).absolutePath)))
-            UnfinishedRecordings.deleteDetails(file)
+            val kept = if (renamed) target else file
+            // The insert can fail (the database's disk full): the recording state ends anyway,
+            // and the user is told.
+            val stored = try {
+                recordingDao.get(recordingDao.insert(recording.copy(filePath = kept.absolutePath)))
+            } catch (e: Exception) {
+                Log.e(TAG, "storeFinishedRecording: storing '${recording.name}' (${kept.name}) failed: $e")
+                null
+            }
+            if (stored != null) {
+                Log.i(TAG, "storeFinishedRecording: '${recording.name}' stored as ${kept.name}, " +
+                        String.format(Locale.ROOT, "%.1f MB", finalSize / 1e6))
+                UnfinishedRecordings.deleteDetails(file)
+            }
             appStateRepository.recordingStartedTimestamp.set(0L)
             if (isBaseband) appStateRepository.basebandRecordingRunning.set(false) else appStateRepository.recordingRunning.set(false)
-            appStateRepository.emitAnalyzerEvent(AppStateRepository.AnalyzerEvent.RecordingFinished(stored))
+            appStateRepository.emitAnalyzerEvent(
+                if (stored != null) AppStateRepository.AnalyzerEvent.RecordingFinished(stored)
+                else AppStateRepository.AnalyzerEvent.IQSourceInformation("Recording '${recording.name}' could not be saved (storage full?)"))
             // The app was swiped away and only this recording kept the analyzer running.
             if (taskRemoved && !isBound) withContext(Dispatchers.Main) {
                 cancelRecordingNotice()
                 if (appStateRepository.analyzerRunning.value && !appStateRepository.anyRecordingRunning.value) {
-                    stopAnalyzer()
+                    stopAnalyzer("recording finished after the app was swiped away")
                     stopSelf()
                 }
             }
@@ -1462,8 +1579,9 @@ class AnalyzerService : Service() {
         return file.renameTo(target).also { if (!it) Log.e(TAG, "renameRecordingFile: renaming to ${target.name} failed - keeping ${file.name}") }
     }
 
-    fun stopBasebandRecording() {
-        demodulator?.stopBasebandRecording()
+    fun stopBasebandRecording(reason: String = "Stop recording button") {
+        Log.i(TAG, "stopBasebandRecording ($reason)")
+        demodulator?.stopBasebandRecording(reason)
     }
 
     private val deviceMaxFftSize by lazy { AutoFftSettings.deviceMaxFftSize(this) }
@@ -1487,9 +1605,75 @@ class AnalyzerService : Service() {
         }
     }
 
+    /**
+     * Logs the discrete settings the user changes while the analyzer runs - rate, gains, AGC,
+     * bias-T, port, FFT, mode, squelch - so a user's log shows what happened before "it stopped
+     * working". Each one second after its last change (a dragged gain slider gives one line), and
+     * not the frequencies or the channel, which change continuously.
+     */
+    private fun logSettingChangesWhileRunning() {
+        val asr = appStateRepository
+        fun <T> watch(name: String, state: AppStateRepository.State<T>, describe: (T) -> Any? = { it }) {
+            // Compared with the value at the session's start (settingSnapshots, taken by
+            // logSessionStart): a start adjusts some of these itself (the rate the source picked,
+            // the RTL-SDR gain index), and the collector sees that only after it counts as running.
+            var known: Any? = null
+            settingSnapshots += { known = describe(state.value) }
+            serviceScope.launch {
+                state.stateFlow.drop(1).debounce(1000).collect { value ->
+                    val described = describe(value)
+                    if (asr.analyzerRunning.value && described != known) {
+                        known = described
+                        Log.i(TAG, "setting changed while running: $name = $described")
+                    }
+                }
+            }
+        }
+        watch("sample rate", asr.sourceSampleRate)
+        watch("HackRF VGA gain (dB)", asr.hackrfVgaGainIndex) { asr.hackrfVgaGainSteps.getOrNull(it) }
+        watch("HackRF LNA gain (dB)", asr.hackrfLnaGainIndex) { asr.hackrfLnaGainSteps.getOrNull(it) }
+        watch("HackRF amp", asr.hackrfAmplifierEnabled)
+        watch("HackRF antenna power", asr.hackrfAntennaPowerEnabled)
+        watch("RTL-SDR manual gain", asr.rtlsdrManualGainEnabled)
+        // the steps are tenths of a dB
+        watch("RTL-SDR gain (dB)", asr.rtlsdrGainIndex) { asr.rtlsdrGainSteps.value.getOrNull(it)?.div(10.0) }
+        watch("RTL-SDR IF gain (dB)", asr.rtlsdrIFGainIndex) { asr.rtlsdrIFGainSteps.value.getOrNull(it)?.div(10.0) }
+        watch("RTL-SDR AGC", asr.rtlsdrAgcEnabled)
+        watch("RTL-SDR ppm", asr.rtlsdrFrequencyCorrection)
+        watch("RTL-SDR bias-T", asr.rtlsdrEnableBiasT)
+        watch("RTL-SDR direct sampling", asr.rtlsdrDirectSamplingMode)
+        watch("Airspy advanced gain", asr.airspyAdvancedGainEnabled)
+        watch("Airspy VGA gain", asr.airspyVgaGain)
+        watch("Airspy LNA gain", asr.airspyLnaGain)
+        watch("Airspy mixer gain", asr.airspyMixerGain)
+        watch("Airspy linearity gain", asr.airspyLinearityGain)
+        watch("Airspy sensitivity gain", asr.airspySensitivityGain)
+        watch("Airspy gain preset", asr.airspyGainPreset)
+        watch("Airspy bias-T", asr.airspyRfBiasEnabled)
+        watch("Airspy HF+ AGC", asr.airspyHfAgcEnabled)
+        watch("Airspy HF+ AGC threshold high", asr.airspyHfAgcThreshold)
+        watch("Airspy HF+ attenuation step", asr.airspyHfAttenuation)
+        watch("Airspy HF+ LNA", asr.airspyHfLnaEnabled)
+        watch("HydraSDR advanced gain", asr.hydraSdrAdvancedGainEnabled)
+        watch("HydraSDR VGA gain", asr.hydraSdrVgaGain)
+        watch("HydraSDR LNA gain", asr.hydraSdrLnaGain)
+        watch("HydraSDR mixer gain", asr.hydraSdrMixerGain)
+        watch("HydraSDR linearity gain", asr.hydraSdrLinearityGain)
+        watch("HydraSDR sensitivity gain", asr.hydraSdrSensitivityGain)
+        watch("HydraSDR gain preset", asr.hydraSdrGainPreset)
+        watch("HydraSDR bias-T", asr.hydraSdrRfBiasEnabled)
+        watch("HydraSDR RF port", asr.hydraSdrRfPortIndex)
+        watch("FFT size", asr.fftSize)
+        watch("waterfall fps", asr.waterfallFps)
+        watch("demodulation", asr.demodulationMode) { it.displayName }
+        watch("squelch", asr.squelchEnabled)
+        watch("low-performance mode", asr.enableLowPerformanceMode)
+    }
+
     private fun handleAppStateChanges() {
         val s = serviceScope
         val asr = appStateRepository
+        logSettingChangesWhileRunning()
 
         // source tab
         s.collectAppState(asr.sourceFrequency) {
@@ -1645,12 +1829,6 @@ class AnalyzerService : Service() {
         s.collectAppState(asr.effectiveAudioVolumeLevel) { demodulator?.audioVolumeLevel = it }
 
         // settings tab
-        s.collectAppState(asr.loggingEnabled) {
-            if (it)
-                LogcatLogger.startLogging(this@AnalyzerService)
-            else if (LogcatLogger.isLogging)
-                LogcatLogger.stopLogging()
-        }
         s.collectAppState(asr.enableLowPerformanceMode) {
             if (it)
                 demodulator?.filterQuality = appStateRepository.lowPerformanceModeFilterQuality.value

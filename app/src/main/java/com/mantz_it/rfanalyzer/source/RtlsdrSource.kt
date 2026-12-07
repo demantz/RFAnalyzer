@@ -1,5 +1,6 @@
 package com.mantz_it.rfanalyzer.source
 
+import android.util.Log
 import com.mantz_it.librtlsdr.RtlSdrDevice
 
 /**
@@ -8,9 +9,9 @@ import com.mantz_it.librtlsdr.RtlSdrDevice
  * Module:      RtlsdrSource.kt
  * Description: The source for an RTL-SDR dongle on USB, on top of UsbSdrSource: tuner gain (manual
  *              or automatic), the RTL2832U's AGC, frequency correction, bias tee and direct
- *              sampling. It names the tuner chip it finds (and the RTL-SDR Blog V4) and reports a
- *              tune outside that tuner's range once, without refusing it; the samples are unsigned
- *              8-bit IQ.
+ *              sampling. It names the tuner chip it finds (and the RTL-SDR Blog V4/V4L) and
+ *              reports a tune outside that tuner's range once, without refusing it; the samples
+ *              are unsigned 8-bit IQ.
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -22,9 +23,9 @@ class RtlsdrSource : UsbSdrSource<RtlSdrDevice>(UsbSdrType.RTLSDR, TAG, Unsigned
     companion object {
         private const val TAG = "RtlsdrSource"
 
-        // The most common RTL2832U VID/PID (RTL-SDR Blog V3 and V4 among others; librtlsdr tells
-        // the V4 apart by its USB product string, see isBlogV4). Used by the instrumented tests;
-        // UsbSdrType.RTLSDR lists every accepted ID.
+        // The most common RTL2832U VID/PID (RTL-SDR Blog V3, V4 and V4L among others; librtlsdr
+        // tells the V4 and V4L apart by their USB product strings, see blogModel). Used by the
+        // instrumented tests; UsbSdrType.RTLSDR lists every accepted ID.
         const val USB_VENDOR_ID = 0x0bda
         const val USB_PRODUCT_ID = 0x2838
 
@@ -42,8 +43,8 @@ class RtlsdrSource : UsbSdrSource<RtlSdrDevice>(UsbSdrType.RTLSDR, TAG, Unsigned
         private val TUNER_MAX_FREQUENCY = longArrayOf(0L, 2200000000L, 948000000L, 1100000000L, 924000000L, 1766000000L, 1766000000L)
         private val TUNER_NAME = listOf("unknown", "E4000", "FC0012", "FC0013", "FC2580", "R820T", "R828D")
 
-        // Blog V4's built-in upconverter/triplexer extends the R828D's HF floor down to 500 kHz.
-        private const val MIN_FREQUENCY_BLOG_V4 = 500000L
+        // The built-in HF upconverter of the Blog V4 and V4L extends the tuner's floor down to 500 kHz.
+        private const val MIN_FREQUENCY_BLOG = 500000L
 
         /** A tuner limit as people write it: "500 kHz", "24 MHz", "1766 MHz". */
         private fun formatMhz(hz: Long): String =
@@ -57,7 +58,7 @@ class RtlsdrSource : UsbSdrSource<RtlSdrDevice>(UsbSdrType.RTLSDR, TAG, Unsigned
     }
 
     // Queried from the opened device (onDeviceOpened).
-    private var isBlogV4: Boolean = false
+    private var blogModel: RtlSdrDevice.BlogModel? = null
     private var tunerType: Int = -1
 
     // Fires onIQSourceInformation at most once per direction per open() - reset in close().
@@ -118,12 +119,21 @@ class RtlsdrSource : UsbSdrSource<RtlSdrDevice>(UsbSdrType.RTLSDR, TAG, Unsigned
     override fun openDevice(fd: Int) = RtlSdrDevice.open(fd)
 
     override fun onDeviceOpened(device: RtlSdrDevice) {
-        isBlogV4 = device.isBlogV4()
+        blogModel = device.getBlogModel()
         tunerType = device.getTunerType()
+        Log.i(TAG, "open: tuner ${TUNER_NAME.getOrElse(tunerType) { "unknown ($it)" }}${blogModel?.let { " (RTL-SDR ${it.product})" } ?: ""}, " +
+            "${device.getTunerGains().size} gain steps")
+    }
+
+    override fun settingsDescription() = buildString {
+        append(if (isManualGain) "manual gain ${gain / 10.0} dB" else "tuner AGC") // tenths of a dB
+        append(", RTL AGC ").append(if (isAutomaticGainControl) "on" else "off")
+        append(", ppm $frequencyCorrection, bias-T ").append(if (biasTeeEnabled) "on" else "off")
+        if (directSamplingMode != 0) append(", direct sampling ").append(if (directSamplingMode == 1) "I" else "Q")
     }
 
     override fun onDeviceClosed() {
-        isBlogV4 = false
+        blogModel = null
         tunerType = -1
         reportedBelowMinFrequency = false
         reportedAboveMaxFrequency = false
@@ -150,7 +160,7 @@ class RtlsdrSource : UsbSdrSource<RtlSdrDevice>(UsbSdrType.RTLSDR, TAG, Unsigned
         // direct sampling bypasses the tuner chip: HF below its range is fine then
         val realMinFrequency = when {
             directSamplingMode != 0 -> 0L
-            isBlogV4 -> MIN_FREQUENCY_BLOG_V4
+            blogModel != null -> MIN_FREQUENCY_BLOG
             else -> TUNER_MIN_FREQUENCY.getOrElse(tunerType) { 0L }
         }
         val realMaxFrequency = TUNER_MAX_FREQUENCY.getOrElse(tunerType) { Long.MAX_VALUE }
@@ -171,8 +181,7 @@ class RtlsdrSource : UsbSdrSource<RtlSdrDevice>(UsbSdrType.RTLSDR, TAG, Unsigned
         }
 
     override val name: String
-        get() = when {
-            isBlogV4 -> "RTL-SDR (Blog V4)"
+        get() = blogModel?.let { "RTL-SDR (${it.product})" } ?: when {
             tunerType < 0 -> "RTL-SDR" // not opened (yet)
             else -> "RTL-SDR ${TUNER_NAME.getOrElse(tunerType) { "unknown ($it)" }}"
         }

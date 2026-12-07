@@ -1,0 +1,7 @@
+- RTL-SDR Blog V4L supported (2.3 received only noise with it)
+- rtl_tcp: works with servers that are slow to answer (rtl_tcp 2.0)
+- HackRF: hardware sync mode is turned off before receiving
+- Airspy HF+: no samples lost at the start of a stream
+- KiwiSDR: a session ended by the server stops at once
+- Log file with much more detail for support requests
+- Fixes: a recording that could not be saved, exports that wrote nothing

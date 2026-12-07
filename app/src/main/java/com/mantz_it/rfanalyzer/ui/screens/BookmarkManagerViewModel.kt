@@ -19,6 +19,7 @@ import androidx.paging.cachedIn
 import com.mantz_it.rfanalyzer.database.*
 import com.mantz_it.rfanalyzer.ui.SnackbarEvent
 import com.mantz_it.rfanalyzer.ui.composable.IconFrequencyBand
+import com.mantz_it.rfanalyzer.util.LogPrivacy
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -81,7 +82,10 @@ class BookmarkManagerViewModel @Inject constructor(
 
     private val _snackbarEvent = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 1)
     val snackbarEvent = _snackbarEvent.asSharedFlow()
-    fun showSnackbar(snackbarEvent: SnackbarEvent) { _snackbarEvent.tryEmit(snackbarEvent) }
+    fun showSnackbar(snackbarEvent: SnackbarEvent) {
+        Log.i(TAG, "snackbar: ${snackbarEvent.message}")
+        _snackbarEvent.tryEmit(snackbarEvent)
+    }
     fun showMessage(msg: String) { showSnackbar(SnackbarEvent(msg)) }
 
     val displayDefaultImportDialog = appStateRepository.displayDefaultImportDialog.stateFlow
@@ -519,10 +523,10 @@ class BookmarkManagerViewModel @Inject constructor(
     fun exportBackup(outUri: Uri) {
         viewModelScope.launch {
             if (stationImporterExporter.exportAll(outUri)) {
-                Log.i(TAG, "exportBackup: success! dest=$outUri")
+                Log.i(TAG, "exportBackup: success! dest=${LogPrivacy.uri(outUri)}")
                 showMessage("Backup successful!")
             } else {
-                Log.w(TAG, "exportBackup: failed! dest=$outUri")
+                Log.w(TAG, "exportBackup: failed! dest=${LogPrivacy.uri(outUri)}")
                 showMessage("Backup failed!")
             }
         }

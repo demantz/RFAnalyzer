@@ -79,6 +79,7 @@ import com.mantz_it.rfanalyzer.ui.tabs.SourceType
 import com.mantz_it.rfanalyzer.ui.screens.AboutScreen
 import com.mantz_it.rfanalyzer.ui.screens.ManualScreen
 import com.mantz_it.rfanalyzer.ui.screens.TutorialScreen
+import com.mantz_it.rfanalyzer.util.LogPrivacy
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -217,14 +218,15 @@ class MainActivity: ComponentActivity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if(intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
                 UsbSdrType.deviceFromIntent(intent)?.let { device ->
-                    Log.d(TAG, "Device attached: ${device.deviceName} (vendor: ${device.vendorId}, product: ${device.productId}, name: ${device.manufacturerName}|${device.productName})")
+                    Log.i(TAG, "usbBroadcastReceiver: attached ${device.deviceName} (${"%04x:%04x".format(device.vendorId, device.productId)} ${device.manufacturerName} ${device.productName})")
                     val type = UsbSdrType.of(device) ?: return
                     if (seenSdrDeviceNames.add(device.deviceName))
                         onSdrAttached(device, type)
                 }
             } else if(intent?.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
                 UsbSdrType.deviceFromIntent(intent)?.let { device ->
-                    Log.d(TAG, "usbBroadcastReceiver:onReceive: Device detached (${device.vendorId}:${device.productId} - ${device.productName})")
+                    // explains a stream that ends right after
+                    Log.i(TAG, "usbBroadcastReceiver: detached ${device.deviceName} (${"%04x:%04x".format(device.vendorId, device.productId)} ${device.productName})")
                     seenSdrDeviceNames.remove(device.deviceName)
                 }
             }
@@ -287,7 +289,7 @@ class MainActivity: ComponentActivity() {
         val versionName = try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "<unknown version>"
         } catch (e: PackageManager.NameNotFoundException) {
-            Log.e(TAG, "onCreate: Cannot read version name: " + e.message);
+            Log.e(TAG, "onCreate: Cannot read version name: $e")
             "<unknown version>"
         }
         appStateRepository.appVersion.set(versionName)
@@ -330,8 +332,7 @@ class MainActivity: ComponentActivity() {
             }
         }
 
-        val maxHeap = Runtime.getRuntime().maxMemory() / 1024 / 1024
-        Log.d(TAG, "onCreate: Max Heap size: ${maxHeap}MB")
+        val maxHeap = Runtime.getRuntime().maxMemory() / 1024 / 1024 // logged by AppDiagnostics
         if (maxHeap < 512)
             Log.w(TAG, "onCreate: Max Heap is less than 512MB! This may cause issues with waterfall rendering!")
 
@@ -661,9 +662,10 @@ class MainActivity: ComponentActivity() {
                         if (UsbSdrType.findAttached(usbManager).any { (_, type) -> type.sourceType == appStateRepository.sourceType.value })
                             mainViewModel.startAnalyzerIfStopped()
                     }
-                    is UiAction.OnStopClicked  -> onStopClickedAction()
+                    is UiAction.OnStopClicked  -> onStopClickedAction(action.reason)
                     is UiAction.OnAutoscaleClicked -> analyzerSurface.autoscale()
                     is UiAction.ShowDialog -> {
+                        Log.i(TAG, "dialog: ${action.title}")
                         shownDialog?.dismiss()
                         shownDialog = AlertDialog.Builder(this@MainActivity)
                             .setTitle(action.title)
@@ -679,28 +681,24 @@ class MainActivity: ComponentActivity() {
                     }
                     is UiAction.ShowDonationDialog -> showDonationDialog.value = true
                     is UiAction.OnShowLogFileClicked -> {
-                        Log.i(TAG,"opening LogFileScreen")
+                        Log.i(TAG, "UiAction.OnShowLogFileClicked: opening LogFileScreen")
                         mainViewModel.navigate(AppScreen.LogFileScreen)
-                        Log.i(TAG,"loading logs..")
-                        mainViewModel.loadLogs(File(filesDir, LogcatLogger.logfileName))
-                        Log.i(TAG,"logs loaded!")
+                        mainViewModel.loadLogs(filesDir)
                     }
                     is UiAction.OnDeleteLogFileClicked -> {
-                        Log.i(TAG, "UiAction.OnDeleteLogFileClicked: Deleting logfile ${LogcatLogger.logfileName}")
-                        File(filesDir, LogcatLogger.logfileName).delete()
+                        Log.i(TAG, "UiAction.OnDeleteLogFileClicked: clearing the log")
+                        withContext(Dispatchers.IO) { LogcatLogger.clear(filesDir) }
                     }
-                    is UiAction.OnSaveLogToFileClicked -> saveFileToUserDirectory(action.destUri, File(filesDir, LogcatLogger.logfileName))
+                    is UiAction.OnSaveLogToFileClicked -> {
+                        val export = exportLog()
+                        if (export != null) saveFileToUserDirectory(action.destUri, export)
+                        else Toast.makeText(this@MainActivity, "No log file to save", Toast.LENGTH_SHORT).show().also { Log.w(TAG, "toast: No log file to save") }
+                    }
                     is UiAction.OnShareLogFileClicked -> {
-                        // shared as a copy: the provider exposes cache/shared/, not files/ (up to 100 MB: off the main thread)
-                        mainViewModel.showLoadingIndicator(true)
-                        try {
-                            val copy = withContext(Dispatchers.IO) { SharedFiles.copyOf(this@MainActivity, File(filesDir, LogcatLogger.logfileName)) }
-                            shareFile(copy, "text/plain", "Share log file via")
-                        } catch (e: java.io.IOException) {
-                            Toast.makeText(this@MainActivity, "No log file to share", Toast.LENGTH_SHORT).show()
-                        } finally {
-                            mainViewModel.showLoadingIndicator(false)
-                        }
+                        // shared as a copy: the provider exposes cache/shared/, not files/
+                        val export = exportLog()
+                        if (export != null) shareFile(export, "text/plain", "Share log file via")
+                        else Toast.makeText(this@MainActivity, "No log file to share", Toast.LENGTH_SHORT).show().also { Log.w(TAG, "toast: No log file to share") }
                     }
                     is UiAction.OnStartRecordingClicked -> if(isBound) analyzerService?.startRecording()
                     is UiAction.OnStopRecordingClicked -> if(isBound) analyzerService?.stopRecording()
@@ -751,7 +749,7 @@ class MainActivity: ComponentActivity() {
 
         // Handle the incoming intent (an IQ file opened with RF Analyzer, the extension's launcher icon)
         if(intent != null) {
-            Log.d(TAG, "onCreate: Incoming intent: action=${intent.action} categories=${intent.categories} data=${intent.data}")
+            Log.d(TAG, "onCreate: Incoming intent: action=${intent.action} categories=${intent.categories} data=${LogPrivacy.uri(intent.data)}")
             // Not again after a configuration change, which recreates the activity with the same intent
             if (savedInstanceState == null && "android.intent.action.VIEW" == intent.action && intent.data != null)
                 handleIncomingFile(intent)
@@ -799,7 +797,7 @@ class MainActivity: ComponentActivity() {
     }
 
     override fun onNewIntent(intent: Intent) {
-        Log.d(TAG, "onNewIntent: received intent: action=${intent.action} categories=${intent.categories} data=${intent.data}")
+        Log.d(TAG, "onNewIntent: received intent: action=${intent.action} categories=${intent.categories} data=${LogPrivacy.uri(intent.data)}")
         super.onNewIntent(intent)
         handleIncomingFile(intent)
         if (isOpenDigitalTabIntent(intent)) {
@@ -815,7 +813,7 @@ class MainActivity: ComponentActivity() {
 
     private fun handleIncomingFile(intent: Intent) {
         val uri = intent.data
-        Log.d(TAG, "handleIncomingFile: Intent.data=$uri")
+        Log.d(TAG, "handleIncomingFile: Intent.data=${LogPrivacy.uri(uri)}")
         // A file shared by a file manager or browser: a content URI. Other schemes (file: into this
         // app's own files, opaque ones without a path) come only from an app sending this exported
         // activity an explicit intent.
@@ -828,7 +826,7 @@ class MainActivity: ComponentActivity() {
                     message = "Load incoming file into File Source? (Analyzer will stop!)",
                     buttonText = "Load File",
                     callback = {
-                        onStopClickedAction()
+                        onStopClickedAction("loading a shared file")
                         setFileSourceFromContentUri(uri)
                         mainViewModel.showSnackbar(SnackbarEvent("File loaded. Press PLAY to start Analyzer!"))
                     }
@@ -903,7 +901,9 @@ class MainActivity: ComponentActivity() {
         val host = networkSourceHost()
         if (host != null && LocalNetworkAccess.isBlocked(this)) {
             lifecycleScope.launch {
-                if (LocalNetworkAccess.isLocalHost(host)) askForLocalNetworkAccess(host) else startAnalyzerService()
+                val local = LocalNetworkAccess.isLocalHost(host)
+                Log.i(TAG, "onStartClickedAction: no local network access; $host is ${if (local) "in the local network - asking" else "not local - starting"}")
+                if (local) askForLocalNetworkAccess(host) else startAnalyzerService()
             }
             return
         }
@@ -918,6 +918,7 @@ class MainActivity: ComponentActivity() {
     }
 
     private fun askForLocalNetworkAccess(host: String) {
+        Log.i(TAG, "dialog: Local network access (asking before the permission request)")
         AlertDialog.Builder(this)
             .setTitle("Local network access")
             .setMessage("RF Analyzer connects to $host in your local network. Android asks for your permission for this " +
@@ -939,6 +940,7 @@ class MainActivity: ComponentActivity() {
     }
 
     private fun showLocalNetworkSettingsHint(host: String) {
+        Log.i(TAG, "dialog: Local network access is off (Android no longer asks)")
         AlertDialog.Builder(this)
             .setTitle("Local network access is off")
             .setMessage("Android no longer asks for RF Analyzer's local network permission, so it can't reach $host. " +
@@ -958,20 +960,21 @@ class MainActivity: ComponentActivity() {
         }
     }
 
-    private fun onStopClickedAction() {
-        Log.d(TAG, "onStopClickedAction: Stopping Service..")
+    private fun onStopClickedAction(reason: String) {
+        Log.d(TAG, "onStopClickedAction ($reason): Stopping Service..")
         if(isBound) {
-            analyzerService?.stopAnalyzer()
+            analyzerService?.stopAnalyzer(reason)
         } else if (appStateRepository.analyzerRunning.value || appStateRepository.analyzerStartPending.value) {
             // In the background (unbound since onStop) the stop goes the way of the notification's
             // Stop button. The trial's end sends it from there too: without it the analyzer kept
             // running and every usage-time save (30 s) showed another trial dialog.
             Log.i(TAG, "onStopClickedAction: Service is not bound - stopping via ACTION_STOP")
             try {
-                startService(Intent(this, AnalyzerService::class.java).setAction(AnalyzerService.ACTION_STOP))
+                startService(Intent(this, AnalyzerService::class.java).setAction(AnalyzerService.ACTION_STOP)
+                    .putExtra(AnalyzerService.EXTRA_STOP_REASON, reason))
             } catch (e: IllegalStateException) {
                 // not allowed from the background without the foreground service
-                Log.w(TAG, "onStopClickedAction: could not reach the service: ${e.message}")
+                Log.w(TAG, "onStopClickedAction: could not reach the service: $e")
             }
         } else {
             Log.w(TAG, "onStopClickedAction: Service is not bound and the analyzer is not running")
@@ -987,11 +990,11 @@ class MainActivity: ComponentActivity() {
                 if (nameIndex != -1 && cursor.moveToFirst()) cursor.getString(nameIndex) else null
             }
         } catch (e: RuntimeException) {
-            Log.w(TAG, "setFileSourceFromContentUri: cannot read $uri", e)
+            Log.w(TAG, "setFileSourceFromContentUri: cannot read ${LogPrivacy.uri(uri)}", e)
             mainViewModel.showSnackbar(SnackbarEvent(message = "Cannot open this file"))
             return
         }
-        Log.d(TAG, "setFileSourceFromContentUri: URI: $uri (Original Filename: $filename)")
+        Log.d(TAG, "setFileSourceFromContentUri: ${LogPrivacy.uri(uri, filename)}")
         mainViewModel.setFilesourceUri(uri.toString(), filename)
     }
 
@@ -1002,6 +1005,27 @@ class MainActivity: ComponentActivity() {
             ScreenOrientation.LANDSCAPE -> setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
             ScreenOrientation.REVERSE_PORTRAIT -> setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT)
             ScreenOrientation.REVERSE_LANDSCAPE -> setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE)
+        }
+    }
+
+    /** The log as it is now (the previous and the current file) in cache/shared/, or null if
+     *  there is none. */
+    private suspend fun exportLog(): File? {
+        mainViewModel.showLoadingIndicator(true)
+        try {
+            return withContext(Dispatchers.IO) {
+                if (!LogcatLogger.hasLog(filesDir)) return@withContext null
+                SharedFiles.named(this@MainActivity, LogcatLogger.logfileName).also { file ->
+                    file.outputStream().use {
+                        LogcatLogger.exportTo(filesDir, it, appStateRepository.nonDefaultSettings(), "settings that differ from their defaults")
+                    }
+                }
+            }
+        } catch (e: java.io.IOException) {
+            Log.e(TAG, "exportLog: cannot write the log export: $e")
+            return null
+        } finally {
+            mainViewModel.showLoadingIndicator(false)
         }
     }
 
@@ -1036,14 +1060,17 @@ class MainActivity: ComponentActivity() {
                     FileCopyService.start(this, srcFile, destUri)
             } else {
                 // Small files don't need the background service
-                contentResolver.openOutputStream(destUri)?.use { outputStream ->
+                val outputStream = contentResolver.openOutputStream(destUri)
+                    ?: throw java.io.IOException("the file's provider gave no stream") // nothing could be written
+                outputStream.use { out ->
                     srcFile.inputStream().use { inputStream ->
-                        inputStream.copyTo(outputStream) // Copy file contents
+                        val bytes = inputStream.copyTo(out) // Copy file contents
+                        Log.i(TAG, "saveFileToUserDirectory: ${srcFile.name} saved to ${LogPrivacy.uri(destUri)}, $bytes bytes")
                     }
                 }
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            Log.e(TAG, "saveFileToUserDirectory: failed to save ${srcFile.name}", e)
             Toast.makeText(this, "Failed to save file ($e)", Toast.LENGTH_SHORT).show()
         }
     }

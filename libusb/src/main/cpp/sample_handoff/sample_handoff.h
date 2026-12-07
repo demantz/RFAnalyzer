@@ -28,6 +28,7 @@
  */
 #pragma once
 
+#include <android/log.h>
 #include <jni.h>
 #include <pthread.h>
 #include <cstdint>
@@ -63,6 +64,7 @@ public:
         onSamplesReady_ = onSamplesReady;
         onStreamingError_ = onStreamingError;
         droppedSamples_ = 0;
+        exceptionLogged_ = false;
         return true;
     }
 
@@ -101,7 +103,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         if (device_ == nullptr || onStreamingError_ == nullptr) return;
         env->CallVoidMethod(device_, onStreamingError_);
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearException(env, "onStreamingError");
     }
 
 private:
@@ -113,13 +115,26 @@ private:
     jmethodID onSamplesReady_ = nullptr;
     jmethodID onStreamingError_ = nullptr;
     uint64_t droppedSamples_ = 0;
+    bool exceptionLogged_ = false; // once per stream: a callback that throws, throws for every transfer
+
+    // An exception from the Kotlin side would otherwise vanish: logged with its stack trace once per stream.
+    void clearException(JNIEnv* env, const char* callback) {
+        if (!env->ExceptionCheck()) return;
+        if (!exceptionLogged_) {
+            exceptionLogged_ = true;
+            __android_log_print(ANDROID_LOG_ERROR, "SampleHandoff",
+                                "%s threw - the transfer is lost (logged once per stream):", callback);
+            env->ExceptionDescribe(); // the stack trace, to logcat (System.err); clears it
+        }
+        env->ExceptionClear();
+    }
 
     void deliverLocked(JNIEnv* env, const void* samples, size_t byteCount) {
         if (device_ == nullptr) return; // not streaming (anymore)
         // waits a bounded time for a free buffer; null: pool exhausted, the transfer is dropped
         auto buffer = static_cast<jbyteArray>(env->CallObjectMethod(device_, getEmptyBuffer_));
         if (env->ExceptionCheck()) {
-            env->ExceptionClear();
+            clearException(env, "getEmptyBuffer");
             return;
         }
         if (buffer == nullptr) return;
@@ -127,7 +142,7 @@ private:
         jint validByteCount = byteCount < static_cast<size_t>(length) ? static_cast<jint>(byteCount) : length;
         env->SetByteArrayRegion(buffer, 0, validByteCount, static_cast<const jbyte*>(samples));
         env->CallVoidMethod(device_, onSamplesReady_, buffer, validByteCount, static_cast<jlong>(droppedSamples_));
-        if (env->ExceptionCheck()) env->ExceptionClear();
+        clearException(env, "onSamplesReady");
         env->DeleteLocalRef(buffer);
     }
 

@@ -118,6 +118,12 @@ class AirspySource : UsbSdrSource<AirspyDevice>(UsbSdrType.AIRSPY, TAG, Signed16
         device.setFrequency(frequency.toInt())
     }
 
+    override fun settingsDescription() = buildString {
+        if (advancedGainEnabled) append("LNA $lnaGain, mixer $mixerGain, VGA $vgaGain")
+        else append("$gainPreset gain ").append(if (gainPreset == AirspyGainPreset.LINEARITY) linearityGain else sensitivityGain)
+        append(", bias-T ").append(if (rfBias) "on" else "off")
+    }
+
     override fun applySettings(device: AirspyDevice) {
         applyGains()
         device.setRfBias(rfBias)

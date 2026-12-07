@@ -56,7 +56,7 @@
 - Demodulation can run as **background service** without a foreground app
 - Significant performance improvements
 - Built-in context-aware help and a full offline in-app manual
-- Compatible with the RTL-SDR Blog v4
+- Compatible with the RTL-SDR Blog V4 and V4L
 
 ---
 

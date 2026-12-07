@@ -1456,8 +1456,8 @@ int rtlsdr_check_dongle_model(void *dev, char *manufact_check, char *product_che
 // path used by rtlsdr_get_usb_strings() below (a known Android/libusb quirk - see the
 // martinmarinov/rtl_tcp_andro- Android driver, which works around it identically:
 // read the manufacturer/product strings directly out of the device EEPROM instead).
-// Without this, rtlsdr_check_dongle_model()/isBlogV4() would never recognize a real
-// RTL-SDR Blog V4 on Android since dev->manufact/dev->product would stay empty.
+// Without this, rtlsdr_check_dongle_model() would never recognize a real RTL-SDR
+// Blog V4 or V4L on Android since dev->manufact/dev->product would stay empty.
 #define RTLSDR_ANDROID_EEPROM_SIZE 256
 #define RTLSDR_ANDROID_STR_OFFSET 0x09
 
@@ -1560,7 +1560,12 @@ static int rtlsdr_open_setup(rtlsdr_dev_t *dev)
 	reg = rtlsdr_i2c_read_reg(dev, R820T_I2C_ADDR, R82XX_CHECK_ADDR);
 	if (reg == R82XX_CHECK_VAL) {
 		fprintf(stderr, "Found Rafael Micro R820T tuner\n");
+
+		if (rtlsdr_check_dongle_model(dev, "RTLSDRBlog", "Blog V4L"))
+			fprintf(stderr, "RTL-SDR Blog V4 Lite Detected\n");
+
 		dev->tuner_type = RTLSDR_TUNER_R820T;
+
 		goto found;
 	}
 

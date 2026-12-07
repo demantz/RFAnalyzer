@@ -5,6 +5,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
@@ -23,7 +24,7 @@ import kotlin.random.Random
  *
  * Module:      TestRtltcpSource.kt
  * Description: The rtl_tcp client against a fake server: handshake, the settings sent on connect,
- *              samples, commands, shutdown.
+ *              samples, commands, shutdown; the wait for a late, partial or missing header.
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -31,8 +32,11 @@ import kotlin.random.Random
  */
 class TestRtltcpSource {
 
-    /** Speaks rtl_tcp's server side: the 12-byte header (magic, tuner type, gain count), then 5-byte commands in, samples out. */
-    private class FakeRtlTcpServer : AutoCloseable {
+    /**
+     * Speaks rtl_tcp's server side: the 12-byte header (magic, tuner type, gain count) as
+     * [sendHeader] writes it, then 5-byte commands in, samples out.
+     */
+    private class FakeRtlTcpServer(sendHeader: (Socket) -> Unit = { it.getOutputStream().write(HEADER) }) : AutoCloseable {
         val server = ServerSocket(0)
         val commands = LinkedBlockingQueue<Pair<Int, Int>>()
         @Volatile var client: Socket? = null
@@ -42,7 +46,7 @@ class TestRtltcpSource {
             thread(isDaemon = true) {
                 val socket = runCatching { server.accept() }.getOrNull() ?: return@thread
                 client = socket
-                socket.getOutputStream().write(ByteBuffer.allocate(12).put("RTL0".toByteArray()).putInt(5).putInt(29).array())
+                runCatching { sendHeader(socket) }
                 connected.countDown()
                 val input = DataInputStream(socket.getInputStream())
                 runCatching { while (true) commands.put(input.readUnsignedByte() to input.readInt()) }
@@ -59,13 +63,25 @@ class TestRtltcpSource {
         override fun close() { client?.close(); server.close() }
     }
 
-    private val server = FakeRtlTcpServer()
+    companion object {
+        /** rtl_tcp's header for an R820T with 29 gain steps. */
+        val HEADER: ByteArray = ByteBuffer.allocate(12).put("RTL0".toByteArray()).putInt(5).putInt(29).array()
+    }
+
+    private var server = FakeRtlTcpServer()
     private val ready = CountDownLatch(1)
     private val errors = LinkedBlockingQueue<String>()
+    private val information = LinkedBlockingQueue<String>()
     private val callback = object : IQSourceInterface.Callback {
         override fun onIQSourceReady(source: IQSourceInterface) { ready.countDown() }
         override fun onIQSourceError(source: IQSourceInterface, message: String) { errors.add(message) }
-        override fun onIQSourceInformation(source: IQSourceInterface, message: String) {}
+        override fun onIQSourceInformation(source: IQSourceInterface, message: String) { information.add(message) }
+    }
+
+    /** Replaces the default server with one that sends the header as [sendHeader] does. */
+    private fun serverSendingHeader(sendHeader: (Socket) -> Unit) {
+        server.close()
+        server = FakeRtlTcpServer(sendHeader)
     }
 
     @After fun tearDown() = server.close()
@@ -136,7 +152,119 @@ class TestRtltcpSource {
         val port = ServerSocket(0).use { it.localPort } // nothing listens here any more
         val source = RtltcpSource("127.0.0.1", port)
         source.open(mock(Context::class.java), callback)
-        assertEquals("Couldn't connect to rtl_tcp instance", errors.poll(10, TimeUnit.SECONDS))
+        assertEquals("Couldn't connect to rtl_tcp at 127.0.0.1:$port (connection refused)", errors.poll(10, TimeUnit.SECONDS))
+        source.close()
+    }
+
+    @Test
+    fun anUnknownHostIsReportedAtOnceNotAsATimeout() {
+        val source = RtltcpSource("no-such-host.invalid", 1234)
+        val startMs = System.currentTimeMillis()
+        source.open(mock(Context::class.java), callback)
+        assertEquals("Unknown host: no-such-host.invalid", errors.poll(10, TimeUnit.SECONDS))
+        val tookMs = System.currentTimeMillis() - startMs
+        assertTrue("reported after $tookMs ms", tookMs < 4000) // the connect timeout is 5 s
+        source.close()
+    }
+
+    @Test
+    fun aServerThatClosesWhileStreamingIsReportedAtOnce() {
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.sampleRate = 1_024_000
+        source.open(mock(Context::class.java), callback)
+        assertTrue(ready.await(5, TimeUnit.SECONDS))
+        source.startSampling()
+        server.send(ByteArray(16384))
+        assertNotNull(source.getPacket(2000)?.also { source.returnPacket(it) })
+        server.client!!.close()
+        assertEquals("rtl_tcp at 127.0.0.1:${server.server.localPort} closed the connection", errors.poll(5, TimeUnit.SECONDS))
+        source.stopSampling()
+        source.close()
+    }
+
+    @Test
+    fun aServerThatIsntRtlTcpIsReported() {
+        // e.g. a web server on that port: its answer is no rtl_tcp header
+        serverSendingHeader { it.getOutputStream().write("HTTP/1.1 400".toByteArray()) }
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.open(mock(Context::class.java), callback)
+        assertEquals("127.0.0.1:${server.server.localPort} is not an rtl_tcp server, or one this app doesn't know (tuner type 49)",
+            errors.poll(10, TimeUnit.SECONDS))
+        source.close()
+    }
+
+    @Test
+    fun aHeaderThatComesLateAndInPiecesIsWaitedFor() {
+        // rtl_tcp 2.0.x sends its header only after a reverse DNS lookup of the client, which can
+        // take seconds (GitHub issue #97: one second was the limit, "Read timed out")
+        serverSendingHeader { socket ->
+            val out = socket.getOutputStream()
+            Thread.sleep(3500) // past the notice after 3 s
+            out.write(HEADER, 0, 6); out.flush()
+            Thread.sleep(100)
+            out.write(HEADER, 6, 6); out.flush()
+        }
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.sampleRate = 1_024_000
+        assertTrue(source.open(mock(Context::class.java), callback))
+        assertTrue(ready.await(10, TimeUnit.SECONDS))
+        assertEquals("RTL-SDR (R820T) at 127.0.0.1:${server.server.localPort}", source.name)
+        assertEquals(0x01 to 0, server.nextCommand()) // the settings follow as usual
+        assertEquals(listOf("rtl_tcp at 127.0.0.1:${server.server.localPort} is slow to answer - waiting up to 30 s"),
+            information.toList())
+        assertEquals(emptyList<String>(), errors.toList())
+        source.close()
+    }
+
+    @Test
+    fun aQuickHeaderBringsNoNotice() {
+        serverSendingHeader { socket -> Thread.sleep(1500); socket.getOutputStream().write(HEADER) }
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.open(mock(Context::class.java), callback)
+        assertTrue(ready.await(10, TimeUnit.SECONDS))
+        assertEquals(emptyList<String>(), information.toList())
+        assertEquals(emptyList<String>(), errors.toList())
+        source.close()
+    }
+
+    @Test
+    fun noHeaderIsReportedAfterTheTimeout() {
+        // rtl_tcp serves one client at a time: while another is connected, the next one's
+        // connection is accepted by the system, but rtl_tcp says nothing
+        serverSendingHeader { Thread.sleep(60_000) }
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.headerTimeoutMs = 2000
+        val startMs = System.currentTimeMillis()
+        source.open(mock(Context::class.java), callback)
+        assertEquals("rtl_tcp at 127.0.0.1:${server.server.localPort} sent no device info within 2 s - is another client connected?",
+            errors.poll(10, TimeUnit.SECONDS))
+        val tookMs = System.currentTimeMillis() - startMs
+        assertTrue("reported after $tookMs ms", tookMs in 2000..3500)
+        assertEquals(1, ready.count)
+        assertTrue(source.close())
+        assertEquals(emptyList<String>(), errors.toList()) // reported once
+    }
+
+    @Test
+    fun aStopEndsTheWaitForTheHeaderAtOnce() {
+        serverSendingHeader { Thread.sleep(60_000) }
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.open(mock(Context::class.java), callback)
+        Thread.sleep(1000)
+        val startMs = System.currentTimeMillis()
+        assertTrue(source.close())
+        val tookMs = System.currentTimeMillis() - startMs
+        assertTrue("close() took $tookMs ms", tookMs < 1000)
+        assertNull(errors.poll(500, TimeUnit.MILLISECONDS))
+        assertEquals(1, ready.count)
+    }
+
+    @Test
+    fun aServerThatClosesBeforeTheHeaderIsReported() {
+        serverSendingHeader { it.getOutputStream().write(HEADER, 0, 4); it.close() }
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.open(mock(Context::class.java), callback)
+        assertEquals("rtl_tcp at 127.0.0.1:${server.server.localPort} closed the connection", errors.poll(10, TimeUnit.SECONDS))
         source.close()
     }
 }

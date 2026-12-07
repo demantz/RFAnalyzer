@@ -96,7 +96,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeOpenFd(
     int result = hydrasdr_open_fd(&device, fd);
 
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to open HydraSdr device, error: %d", result);
+        LOGE("Failed to open HydraSdr device, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
         return result;
     }
     LOGI("HydraSdr device opened successfully, pointer: %p", device);
@@ -121,7 +121,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeVersionStringRead(
     char version[128] = {};
     int result = hydrasdr_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version));
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to read version string, error: %d", result);
+        LOGE("Failed to read version string, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
         return nullptr;
     }
     version[sizeof(version) - 1] = 0;
@@ -143,7 +143,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeClose(
     LOGI("Closing HydraSdr device, pointer: %p", device);
     int result = hydrasdr_close(device); // also stops a running stream
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to close HydraSdr device, error: %d", result);
+        LOGE("Failed to close HydraSdr device, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
     }
     g_handoff.unbind(env);
     return result;
@@ -205,7 +205,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeSetSampleRate(
     LOGI("Setting sample rate to %u for device %p", rate, device);
     int result = hydrasdr_set_samplerate(device, rate);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to set sample rate, error: %d", result);
+        LOGE("Failed to set sample rate, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
     }
     return result;
 }
@@ -222,10 +222,10 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeSetFrequency(
         return HYDRASDR_ERROR_INVALID_PARAM;
     }
     auto freq = static_cast<uint64_t>(freq_hz);
-    LOGI("Setting frequency to %llu Hz for device %p", static_cast<unsigned long long>(freq), device);
+    // Not logged on success: every retune (dragging the spectrum) comes through here.
     int result = hydrasdr_set_freq(device, freq);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to set frequency, error: %d", result);
+        LOGE("Failed to set frequency, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
     }
     return result;
 }
@@ -245,7 +245,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeSetRfBias(
     LOGI("Setting RF bias to %d for device %p", bias_value, device);
     int result = hydrasdr_set_rf_bias(device, bias_value);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to set RF bias, error: %d", result);
+        LOGE("Failed to set RF bias, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
     }
     return result;
 }
@@ -265,7 +265,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeSetRfPort(
     LOGI("Setting RF port to %d for device %p", rf_port, device);
     int result = hydrasdr_set_rf_port(device, rf_port);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to set RF port, error: %d", result);
+        LOGE("Failed to set RF port, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
     }
     return result;
 }
@@ -286,7 +286,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeGetSamplerates(
     // First call to get the number of available sample rates
     int result = hydrasdr_get_samplerates(device, &num_samplerates, 0);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to get number of samplerates, error: %d", result);
+        LOGE("Failed to get number of samplerates, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
         return result;
     }
 
@@ -299,7 +299,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeGetSamplerates(
 
     result = hydrasdr_get_samplerates(device, rates_buffer, num_samplerates);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("Failed to get samplerates, error: %d", result);
+        LOGE("Failed to get samplerates, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
         delete[] rates_buffer;
         return result;
     }
@@ -367,7 +367,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeGetDeviceInfo(
     hydrasdr_device_info_t info;
     int result = hydrasdr_get_device_info(device, &info);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("nativeGetDeviceInfo: hydrasdr_get_device_info failed, error: %d", result);
+        LOGE("nativeGetDeviceInfo: hydrasdr_get_device_info failed, error: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
         return nullptr;
     }
 
@@ -454,7 +454,7 @@ Java_com_mantz_1it_libhydrasdr_HydraSdrDevice_nativeStartRX(JNIEnv *env, jobject
 
     int result = hydrasdr_start_rx(device, hydrasdr_callback, nullptr);
     if (result != HYDRASDR_SUCCESS) {
-        LOGE("hydrasdr_start_rx() failed: %d", result);
+        LOGE("hydrasdr_start_rx() failed: %s (%d)", hydrasdr_error_name(static_cast<enum hydrasdr_error>(result)), result);
         // The device stays open: nativeStopRX()/nativeClose() own its lifecycle, not this function.
         g_handoff.unbind(env);
         return result;

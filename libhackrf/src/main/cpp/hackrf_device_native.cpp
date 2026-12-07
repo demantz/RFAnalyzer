@@ -37,6 +37,7 @@
 
 #define LOG_TAG "NativeLibHackRF"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 // ============================================================
@@ -113,13 +114,13 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeOpenFd(
     libusb_set_option(NULL, LIBUSB_OPTION_NO_DEVICE_DISCOVERY, NULL);
     int r = hackrf_init();
     if (r != HACKRF_SUCCESS) {
-        LOGE("hackrf_init failed: %d", r);
+        LOGE("hackrf_init failed: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(r)), r);
         return static_cast<jlong>(r);
     }
 
     int result = hackrf_open_fd(fd, &device);
     if (result != HACKRF_SUCCESS) {
-        LOGE("hackrf_open_fd failed: %d", result);
+        LOGE("hackrf_open_fd failed: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
         return static_cast<jlong>(result);
     }
 
@@ -163,10 +164,122 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeVersionStringRead(
     char version[128] = {};
     int result = hackrf_version_string_read(device, reinterpret_cast<char *>(&version), sizeof(version) - 1);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to read hackrf version string, error: %d", result);
+        LOGE("Failed to read hackrf version string, error: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
         return nullptr;
     }
     return env->NewStringUTF(version);
+}
+
+// ============================================================
+// JNI: What the log needs to know about the device: board, revision, firmware, USB API
+// Java: private native String nativeDeviceInfo(long nativePtr);
+// Returns "<board name>|<details>", or null.
+// ============================================================
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_mantz_1it_libhackrf_HackrfDevice_nativeDeviceInfo(
+        JNIEnv* env,
+        jobject /* this */,
+        jlong nativePtr) {
+
+    std::lock_guard<std::mutex> lock(g_nativeStateMutex);
+    if (is_close_started()) return nullptr;
+    hackrf_device* device = get_device_ptr(nativePtr);
+    if (device == nullptr) return nullptr;
+
+    char buf[96];
+    std::string name;
+    std::string details;
+    uint8_t boardId = BOARD_ID_UNDETECTED;
+    int r = hackrf_board_id_read(device, &boardId);
+    bool knownBoard = false;
+    if (r == HACKRF_SUCCESS) {
+        // The board's name (shown in the app) only for a board libhackrf knows: a clone may
+        // report an ID it calls "unrecognized" or "unknown"
+        const char* idName = hackrf_board_id_name(static_cast<hackrf_board_id>(boardId));
+        knownBoard = hackrf_board_id_platform(static_cast<hackrf_board_id>(boardId)) != 0;
+        name = knownBoard ? idName : "HackRF";
+        if (knownBoard) snprintf(buf, sizeof(buf), "board ID %u", boardId);
+        else snprintf(buf, sizeof(buf), "board ID %u (%s)", boardId, idName);
+        details = buf;
+    } else {
+        name = "HackRF";
+        details = std::string("board ID unreadable (") + hackrf_error_name(static_cast<hackrf_error>(r)) + ")";
+    }
+    uint8_t rev = BOARD_REV_UNDETECTED;
+    if (hackrf_board_rev_read(device, &rev) == HACKRF_SUCCESS && rev != BOARD_REV_UNDETECTED) {
+        details += std::string(", ") + hackrf_board_rev_name(static_cast<hackrf_board_rev>(rev));
+    }
+    char version[128] = {};
+    r = hackrf_version_string_read(device, version, sizeof(version) - 1);
+    details += std::string(", firmware ") + (r == HACKRF_SUCCESS ? version : "unreadable");
+    uint16_t usbApi = 0;
+    if (hackrf_usb_api_version_read(device, &usbApi) == HACKRF_SUCCESS) {
+        snprintf(buf, sizeof(buf), ", USB API %x.%02x", (usbApi >> 8) & 0xFF, usbApi & 0xFF);
+        details += buf;
+    }
+    // A firmware built for another board (hackrf_info reports the same mismatch)
+    uint32_t platform = 0;
+    if (knownBoard && hackrf_supported_platform_read(device, &platform) == HACKRF_SUCCESS
+            && (platform & hackrf_board_id_platform(static_cast<hackrf_board_id>(boardId))) == 0) {
+        details += ", FIRMWARE DOES NOT SUPPORT THIS BOARD";
+    }
+    return env->NewStringUTF((name + "|" + details).c_str());
+}
+
+// ============================================================
+// JNI: State of the M0 core's sample loop (for the log when samples are missing)
+// Java: private native long[] nativeM0State(long nativePtr);
+// Returns [requested_mode, request_flag, active_mode, m0_count, m4_count, num_shortfalls,
+// longest_shortfall, shortfall_limit, threshold, next_mode, error], or [-1, hackrf_error] if
+// the firmware can't tell (USB API before 1.06).
+// ============================================================
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_mantz_1it_libhackrf_HackrfDevice_nativeM0State(
+        JNIEnv* env,
+        jobject /* this */,
+        jlong nativePtr) {
+
+    std::lock_guard<std::mutex> lock(g_nativeStateMutex);
+    if (is_close_started()) return nullptr;
+    hackrf_device* device = get_device_ptr(nativePtr);
+    if (device == nullptr) return nullptr;
+
+    hackrf_m0_state st = {};
+    int r = hackrf_get_m0_state(device, &st);
+    jlong values[11];
+    jsize count = 11;
+    if (r != HACKRF_SUCCESS) {
+        values[0] = -1;
+        values[1] = r;
+        count = 2;
+    } else {
+        values[0] = st.requested_mode;
+        values[1] = st.request_flag;
+        values[2] = st.active_mode;
+        values[3] = st.m0_count;
+        values[4] = st.m4_count;
+        values[5] = st.num_shortfalls;
+        values[6] = st.longest_shortfall;
+        values[7] = st.shortfall_limit;
+        values[8] = st.threshold;
+        values[9] = st.next_mode;
+        values[10] = st.error;
+    }
+    jlongArray result = env->NewLongArray(count);
+    if (result != nullptr) env->SetLongArrayRegion(result, 0, count, values);
+    return result;
+}
+
+// ============================================================
+// JNI: Name of a hackrf_error (for the Kotlin side's log)
+// Java: private static native String nativeErrorName(int error);
+// ============================================================
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_mantz_1it_libhackrf_HackrfDevice_nativeErrorName(
+        JNIEnv* env,
+        jclass /* clazz */,
+        jint error) {
+    return env->NewStringUTF(hackrf_error_name(static_cast<hackrf_error>(error)));
 }
 
 // ============================================================
@@ -200,7 +313,7 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeClose(
     LOGI("Closing HackRF device, pointer: %p", device);
     int result = hackrf_close(device);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to close HackRF device, error: %d", result);
+        LOGE("Failed to close HackRF device, error: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
     }
     // No hackrf_exit(): the libusb context of hackrf_init() stays for the process and is reused
     return result;
@@ -257,10 +370,10 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeSetFrequency(
         return HACKRF_ERROR_INVALID_PARAM;
     }
     uint64_t freq = static_cast<uint64_t>(freq_hz);
-    LOGI("Setting HackRF frequency to %llu Hz for device %p", (unsigned long long)freq, device);
+    // Not logged on success: every retune (dragging the spectrum) comes through here.
     int result = hackrf_set_freq(device, freq);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to set frequency, error: %d", result);
+        LOGE("Failed to set frequency %llu Hz, error: %s (%d)", (unsigned long long)freq, hackrf_error_name(static_cast<hackrf_error>(result)), result);
     }
     return result;
 }
@@ -316,7 +429,7 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeSetSampleRate(
     LOGI("Setting HackRF sample rate to %f for device %p", rate, device);
     int result = hackrf_set_sample_rate(device, rate);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to set sample rate, error: %d", result);
+        LOGE("Failed to set sample rate, error: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
     }
     return result;
 }
@@ -349,7 +462,7 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeSetLnaGain(
     LOGI("Setting HackRF LNA gain to %u for device %p", gain_value, device);
     int result = hackrf_set_lna_gain(device, gain_value);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to set LNA gain, error: %d", result);
+        LOGE("Failed to set LNA gain, error: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
     }
     return result;
 }
@@ -377,7 +490,7 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeSetVgaGain(
     LOGI("Setting HackRF VGA gain to %u for device %p", gain_value, device);
     int result = hackrf_set_vga_gain(device, gain_value);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to set VGA gain, error: %d", result);
+        LOGE("Failed to set VGA gain, error: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
     }
     return result;
 }
@@ -411,7 +524,7 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeSetAmpEnable(
 
     int result = hackrf_set_amp_enable(device, enable);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to set amplifier state, error: %d", result);
+        LOGE("Failed to set amplifier state, error: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
     }
 
     return result;
@@ -446,7 +559,7 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeSetAntennaEnable(
 
     int result = hackrf_set_antenna_enable(device, enable);
     if (result != HACKRF_SUCCESS) {
-        LOGE("Failed to set antenna power state, error: %d", result);
+        LOGE("Failed to set antenna power state, error: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
     }
 
     return result;
@@ -492,9 +605,16 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeStartRX(
         return HACKRF_ERROR_OTHER;
     }
 
+    // With hardware sync on, the HackRF waits for a trigger pulse before it sends a sample - a mode
+    // another program may have left set. hackrf_transfer switches it off before every start, too.
+    int syncResult = hackrf_set_hw_sync_mode(device, 0);
+    if (syncResult != HACKRF_SUCCESS) {
+        LOGW("nativeStartRX: hackrf_set_hw_sync_mode(off) failed: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(syncResult)), syncResult);
+    }
+
     int result = hackrf_start_rx(device, hackrf_callback, nullptr);
     if (result != HACKRF_SUCCESS) {
-        LOGE("hackrf_start_rx() failed: %d", result);
+        LOGE("hackrf_start_rx() failed: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
 
         // The device stays open: nativeStopRX()/nativeClose() own its lifecycle, and the Kotlin
         // side still holds the pointer.
@@ -533,6 +653,7 @@ Java_com_mantz_1it_libhackrf_HackrfDevice_nativeStopRX(
 
     g_handoff.unbind(env);
 
-    LOGI("nativeStopRX: HackRF streaming stopped");
+    if (result == HACKRF_SUCCESS) LOGI("nativeStopRX: HackRF streaming stopped");
+    else LOGW("nativeStopRX: hackrf_stop_rx failed: %s (%d)", hackrf_error_name(static_cast<hackrf_error>(result)), result);
     return (result == HACKRF_SUCCESS) ? HACKRF_SUCCESS : result;
 }

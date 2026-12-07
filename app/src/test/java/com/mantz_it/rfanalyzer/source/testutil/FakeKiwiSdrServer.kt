@@ -283,6 +283,10 @@ class FakeKiwiSdrServer {
         sendBinary("SND".toByteArray(StandardCharsets.US_ASCII) + byteArrayOf(0x08, 0, 0))
     }
 
+    /** Sends a WebSocket close frame (as a KiwiSDR kicking a client) and keeps the TCP connection open. */
+    fun sendClose(code: Int, reason: String) =
+        sendFrame(0x8, byteArrayOf((code shr 8).toByte(), code.toByte()) + reason.toByteArray(StandardCharsets.UTF_8))
+
     /** Drops the TCP connection without a WebSocket close handshake, simulating a server crash/network loss. */
     fun disconnectAbruptly() {
         try {

@@ -103,7 +103,7 @@ Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeOpenFd(
 
     int result = rtlsdr_open_fd(fd, &device);
     if (result != 0) {
-        LOGE("rtlsdr_open_fd failed: %d", result);
+        LOGE("rtlsdr_open_fd failed: %d (%s)", result, libusb_error_name(result));
         return static_cast<jlong>(result);
     }
 
@@ -204,7 +204,8 @@ Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeSetFreqCorrection(
     rtlsdr_dev_t* device = get_device_ptr(nativePtr);
     if (device == nullptr) { LOGE("nativeSetFreqCorrection: Invalid native pointer"); return -1; }
     int result = rtlsdr_set_freq_correction(device, static_cast<int>(ppm));
-    if (result != 0) LOGE("Failed to set frequency correction, error: %d", result);
+    // -2: the correction is already set (every start sets it again) - not an error
+    if (result != 0 && result != -2) LOGE("Failed to set frequency correction %d ppm, error: %d", ppm, result);
     return result;
 }
 
@@ -279,18 +280,26 @@ Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeGetTunerType(
 }
 
 // ============================================================
-// JNI: Whether the opened device is an RTL-SDR Blog V4 - librtlsdr's own
-// rtlsdr_check_dongle_model(), the check it uses to pick the V4's 28.8 MHz tuner crystal.
-// Java: private native boolean nativeIsBlogV4(long nativePtr);
+// JNI: Whether the opened device has the given USB manufacturer and product strings -
+// librtlsdr's own rtlsdr_check_dongle_model(), the check behind its RTL-SDR Blog V4 and
+// V4L handling (tuner crystal, HF upconversion, input switching).
+// Java: private native boolean nativeIsDongleModel(long nativePtr, String manufacturer, String product);
 // ============================================================
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeIsBlogV4(
-        JNIEnv* env, jobject /* thiz */, jlong nativePtr) {
+Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeIsDongleModel(
+        JNIEnv* env, jobject /* thiz */, jlong nativePtr, jstring manufacturer, jstring product) {
     std::lock_guard<std::mutex> lock(g_nativeStateMutex);
     if (is_close_started()) return JNI_FALSE;
     rtlsdr_dev_t* device = get_device_ptr(nativePtr);
-    if (device == nullptr) { LOGE("nativeIsBlogV4: Invalid native pointer"); return JNI_FALSE; }
-    int result = rtlsdr_check_dongle_model(device, (char*)"RTLSDRBlog", (char*)"Blog V4");
+    if (device == nullptr) { LOGE("nativeIsDongleModel: Invalid native pointer"); return JNI_FALSE; }
+    const char* manufacturerChars = env->GetStringUTFChars(manufacturer, nullptr);
+    const char* productChars = env->GetStringUTFChars(product, nullptr);
+    int result = 0;
+    if (manufacturerChars != nullptr && productChars != nullptr) {
+        result = rtlsdr_check_dongle_model(device, const_cast<char*>(manufacturerChars), const_cast<char*>(productChars));
+    }
+    if (manufacturerChars != nullptr) env->ReleaseStringUTFChars(manufacturer, manufacturerChars);
+    if (productChars != nullptr) env->ReleaseStringUTFChars(product, productChars);
     return result != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -366,7 +375,7 @@ static void rtlsdr_rx_thread_func(rtlsdr_dev_t* device) {
 
     LOGI("rtlsdr_rx_thread_func: starting rtlsdr_read_async");
     int result = rtlsdr_read_async(device, rtlsdr_callback, nullptr, RTLSDR_BUF_NUM, RTLSDR_BUFFER_SIZE);
-    LOGI("rtlsdr_rx_thread_func: rtlsdr_read_async returned %d", result);
+    LOGI("rtlsdr_rx_thread_func: rtlsdr_read_async returned %d (%s)", result, libusb_error_name(result));
 
     // Non-zero: librtlsdr gave up (device lost, persistent USB transfer errors); a stop
     // (rtlsdr_cancel_async()) returns 0. Tell the Kotlin side, so the app reports it

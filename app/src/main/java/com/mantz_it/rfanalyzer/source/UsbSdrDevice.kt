@@ -6,13 +6,16 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.IntentCompat
 import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
 import android.os.Handler
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import com.mantz_it.rfanalyzer.ui.tabs.SourceType
+import java.util.Locale
 
 /**
  * <h1>RF Analyzer - USB SDR Devices</h1>
@@ -94,6 +97,10 @@ internal class UsbSdrOpener(private val type: UsbSdrType, private val tag: Strin
 
     private var generation = 0
     private var openThread: Thread? = null
+    // The connection of the open device: the native driver wraps its file descriptor without
+    // owning it, so it is closed after the driver ([closeConnection]).
+    @Volatile
+    private var connection: UsbDeviceConnection? = null
     private var permissionReceiver: BroadcastReceiver? = null
     private var receiverContext: Context? = null
 
@@ -113,13 +120,14 @@ internal class UsbSdrOpener(private val type: UsbSdrType, private val tag: Strin
         val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
         val device = UsbSdrType.findAttached(usbManager).firstOrNull { it.second == type }?.first
         if (device == null) {
-            Log.i(tag, "open: No ${type.displayName} device found.")
+            Log.i(tag, "open: No ${type.displayName} device found (${usbManager.deviceList.size} other USB devices).")
             usbManager.deviceList.values.forEach {
-                Log.i(tag, "open: Unknown USB device: ${it.deviceName} (VendorId: ${it.vendorId}, ProductId: ${it.productId})")
+                Log.i(tag, "open: other USB device: ${describe(it)}")
             }
             return false
         }
-        Log.i(tag, "open: device=${device.deviceName} (vendorId: ${device.vendorId} productId: ${device.productId})")
+        val sameType = UsbSdrType.findAttached(usbManager).count { it.second == type }
+        Log.i(tag, "open: ${describe(device)}" + if (sameType > 1) " - first of $sameType ${type.displayName}s attached" else "")
 
         if (usbManager.hasPermission(device)) {
             startOpenThread(device, context, gen, openNative, closeNative, onOpened, onError)
@@ -157,6 +165,12 @@ internal class UsbSdrOpener(private val type: UsbSdrType, private val tag: Strin
         Log.i(tag, "open: requesting permission for device: ${device.deviceName}")
         usbManager.requestPermission(device, permissionIntent)
         return true
+    }
+
+    /** After the driver closed the device: closes its USB connection (and file descriptor). */
+    fun closeConnection() {
+        connection?.close()
+        connection = null
     }
 
     /** Invalidates any open still in flight and waits for the open thread to finish. */
@@ -217,12 +231,14 @@ internal class UsbSdrOpener(private val type: UsbSdrType, private val tag: Strin
 
         val connection = usbManager.openDevice(device)
         if (connection == null) {
-            Log.w(tag, "openDevice: Error opening USB connection.")
+            Log.w(tag, "openDevice: Android refused the USB connection to ${device.deviceName} (detached meanwhile?)")
             if (gen == generation) onError("USB connection failed")
             return
         }
 
+        val startNs = System.nanoTime()
         val (handle, error) = openNative(connection.fileDescriptor)
+        val ms = (System.nanoTime() - startNs) / 1_000_000
         if (handle != null) {
             if (gen != generation) {
                 Log.i(tag, "openDevice: open completed after being superseded - closing immediately.")
@@ -230,17 +246,47 @@ internal class UsbSdrOpener(private val type: UsbSdrType, private val tag: Strin
                 connection.close() // the native side wraps the fd without owning it
                 return
             }
+            Log.i(tag, "openDevice: ${type.displayName} opened in $ms ms")
+            this.connection = connection
             onOpened(handle)
             return
         }
 
-        Log.w(tag, "openDevice: Failed to open ${type.displayName} ($error)")
+        Log.w(tag, "openDevice: Failed to open ${type.displayName} after $ms ms ($error)")
         connection.close() // else the fd stays open until the process ends
         if (gen == generation) {
             onError("Failed to open ${type.displayName} ($error)")
             Handler(context.mainLooper).post {
                 Toast.makeText(context, "Failed to open ${type.displayName} ($error)", Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    companion object {
+        /**
+         * The device as the log needs it: its names, IDs, version (bcdDevice) and the USB speed it
+         * runs at, read from its bulk IN endpoint: a device that fell back to full speed (a bad
+         * cable or hub) offers 64-byte packets and cannot carry an SDR's sample rate.
+         */
+        fun describe(device: UsbDevice): String {
+            var bulkInPacketSize = 0
+            for (i in 0 until device.interfaceCount) {
+                val intf = device.getInterface(i)
+                for (e in 0 until intf.endpointCount) {
+                    val ep = intf.getEndpoint(e)
+                    if (bulkInPacketSize == 0 && ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_IN)
+                        bulkInPacketSize = ep.maxPacketSize
+                }
+            }
+            val speed = when {
+                bulkInPacketSize >= 1024 -> "super speed"
+                bulkInPacketSize >= 512 -> "high speed"
+                bulkInPacketSize > 0 -> "FULL SPEED ONLY"
+                else -> "speed unknown"
+            }
+            val ids = String.format(Locale.ROOT, "%04x:%04x", device.vendorId, device.productId)
+            return "${device.manufacturerName?.trim()} ${device.productName?.trim()} ($ids, version ${device.version}) " +
+                "at ${device.deviceName}, $speed (bulk IN $bulkInPacketSize B)"
         }
     }
 }

@@ -16,6 +16,7 @@
         <exclude domain="file" path="datastore/rf_analyzer_private.preferences_pb.tmp" />
         <exclude domain="file" path="recordings/" />
         <exclude domain="file" path="rfanalyzer.log" />
+        <exclude domain="file" path="rfanalyzer.previous.log" />
         <exclude domain="database" path="digital_packets_db" />
         <exclude domain="database" path="digital_packets_db-wal" />
         <exclude domain="database" path="digital_packets_db-shm" />

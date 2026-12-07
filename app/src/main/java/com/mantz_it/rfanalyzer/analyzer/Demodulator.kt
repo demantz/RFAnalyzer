@@ -12,6 +12,7 @@ import java.io.BufferedOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 
 /**
@@ -107,7 +108,8 @@ class Demodulator(
     private var onRecordingStopped: ((finalSize: Long) -> Unit)? = null
     private var onFileSizeUpdate: ((currentFileSize: Long) -> Unit)? = null
     private var onFirstSampleRecorded: ((timestamp: Long) -> Unit)? = null
-    private var stopRecordingRequested = false
+    @Volatile private var stopRecordingRequested = false
+    @Volatile private var stopRecordingReason = ""      // why it stops, for the log
     private var recordingCounter: Long = 0
     private val recordingByteBuffer = ByteBuffer.allocate(4 * 1000).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -151,10 +153,14 @@ class Demodulator(
     /**
      * Will stop writing baseband samples to the bufferedOutputStream and close it.
      */
-    fun stopBasebandRecording() {
+    fun stopBasebandRecording(reason: String) {
+        if (!stopRecordingRequested) stopRecordingReason = reason
         this.stopRecordingRequested = true
-        Log.i(LOGTAG, "stopBasebandRecording")
     }
+
+    /** E.g. "48.0 MB in 12.0 s": what was written since the start. */
+    private fun recordingSummary() = String.format(Locale.ROOT, "%.1f MB in %.1f s", recordedFileSize / 1e6,
+        (System.currentTimeMillis() - recordedStartTimestamp) / 1000.0)
 
     fun startBasebandRecording(bufferedOutputStream: BufferedOutputStream,
                                 maxRecordingTime: Long? = null,                          // Maximum time to record (in milliseconds). null -> never stop
@@ -163,6 +169,7 @@ class Demodulator(
                                 onFileSizeUpdate: (currentFileSize: Long) -> Unit,       // periodical callback during recording to report file size (in bytes) to ui
                                 onFirstSampleRecorded: (timestamp: Long) -> Unit) {      // callback with the UTC time (ms) of the first recorded sample
         stopRecordingRequested = false
+        stopRecordingReason = ""
         recordedFileSize = 0
         recordedStartTimestamp = System.currentTimeMillis()
         recordingByteBuffer.clear()
@@ -209,20 +216,18 @@ class Demodulator(
                     // only what passes it - including the burst's start from before it opened.
                     writeSamplesToRecording(re, im, n, inputSamples.timestamp)
                 } catch (e: IOException) {
-                    Log.e(LOGTAG, "run: Error while writing to output stream (baseband recording): " + e.message)
-                    stopBasebandRecording()
+                    Log.e(LOGTAG, "run: Error while writing to output stream (baseband recording): $e")
+                    stopBasebandRecording("write error: $e")
                 }
                 // report file size every 100 packets:
                 if (recordingCounter % 100 == 0L) onFileSizeUpdate?.let { it(recordedFileSize) }
                 // check if recording should stop:
                 maxRecordingTime?.let { if (it <= (System.currentTimeMillis() - recordedStartTimestamp)) {
-                        Log.i(LOGTAG, "run: Max Baseband Recording Time reached!")
-                        stopBasebandRecording()
+                        stopBasebandRecording("time limit of ${it / 1000} s reached")
                     }
                 }
                 maxRecordingFileSize?.let { if (it <= recordedFileSize) {
-                        Log.i(LOGTAG, "run: Max Baseband Recording File Size reached!")
-                        stopBasebandRecording()
+                        stopBasebandRecording("size limit of ${it / 1024 / 1024} MB reached")
                     }
                 }
                 if (stopRecordingRequested) {
@@ -232,10 +237,10 @@ class Demodulator(
                         recordingByteBuffer.clear()
                         bufferedOutputStream!!.close()
                     } catch (e: IOException) {
-                        Log.e(LOGTAG, "run: Error while closing output stream (baseband recording): " + e.message)
+                        Log.e(LOGTAG, "run: Error while closing output stream (baseband recording): $e")
                     }
                     bufferedOutputStream = null
-                    Log.i(LOGTAG, "run: Baseband recording stopped.")
+                    Log.i(LOGTAG, "run: Baseband recording stopped ($stopRecordingReason): ${recordingSummary()}")
                     onRecordingStopped?.let { it(recordedFileSize) }
                 }
                 recordingCounter++
@@ -356,10 +361,10 @@ class Demodulator(
                 recordingByteBuffer.clear()
                 bufferedOutputStream!!.close()
             } catch (e: IOException) {
-                Log.e(LOGTAG, "run: Error while closing output stream (cleanup)(baseband recording): " + e.message)
+                Log.e(LOGTAG, "run: Error while closing output stream (cleanup)(baseband recording): $e")
             }
             bufferedOutputStream = null
-            Log.i(LOGTAG, "run: Baseband recording stopped (Demodulator shutting down).")
+            Log.i(LOGTAG, "run: Baseband recording stopped (the demodulator stopped): ${recordingSummary()}")
             onRecordingStopped?.let { it(recordedFileSize) }
         }
         Log.i(LOGTAG, "Demodulator stopped. (Thread: " + this.name + ")")

@@ -1,11 +1,13 @@
 package com.mantz_it.rfanalyzer.analyzer
 
 import android.util.Log
+import com.mantz_it.rfanalyzer.util.RateLimitedLog
 import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
 import com.mantz_it.rfanalyzer.source.IQSourceInterface
 import com.mantz_it.rfanalyzer_ipc.SamplePacket
 import java.io.BufferedOutputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 
 /**
@@ -67,7 +69,9 @@ class Scheduler(
     private var stopRequested = true
 
     // Recording
-    private var stopRecording = false
+    @Volatile private var stopRecording = false
+    private val demodQueueFlushes = RateLimitedLog(LOGTAG)
+    @Volatile private var stopRecordingReason = ""                          // why it stops, for the log
     private var bufferedOutputStream: BufferedOutputStream? = null          // Used for recording
     private var recordedFileSize: Long = 0                                  // Number of bytes written to the recording file
     private var recordedStartTimestamp: Long = 0                            // Timestamp of when recording was started
@@ -110,8 +114,8 @@ class Scheduler(
             bufferedOutputStream?.write(bytes, 0, count)
             recordedFileSize += count.toLong()
         } catch (e: IOException) {
-            Log.e(LOGTAG, "run: Error while writing to output stream (recording): " + e.message)
-            this.stopRecording()
+            Log.e(LOGTAG, "run: Error while writing to output stream (recording): $e")
+            this.stopRecording("write error: $e")
         }
     }
 
@@ -180,10 +184,15 @@ class Scheduler(
     /**
      * Will stop writing samples to the bufferedOutputStream and close it.
      */
-    fun stopRecording() {
+    fun stopRecording(reason: String) {
+        if (!stopRecording) stopRecordingReason = reason
         this.stopRecording = true
-        Log.i(LOGTAG, "stopRecording")
     }
+
+    /** E.g. "48.0 MB in 12.0 s": what was written since the start. */
+    private fun recordingSummary() = String.format(Locale.ROOT, "%.1f MB in %.1f s", recordedFileSize / 1e6,
+        (System.currentTimeMillis() - recordedStartTimestamp) / 1000.0) +
+        (if (onlyWhenSquelchIsSatisfied) " (only while the squelch was open)" else "")
 
     fun startRecording(bufferedOutputStream: BufferedOutputStream,
                        onlyWhenSquelchIsSatisfied: Boolean,                     // only write samples to file when squelch is satisfied
@@ -192,6 +201,7 @@ class Scheduler(
                        onRecordingStopped: (finalSize: Long) -> Unit,           // callback when recording stops (with final file size in bytes)
                        onFileSizeUpdate: (currentFileSize: Long) -> Unit) {     // periodical callback during recording to report file size (in bytes) to ui
         stopRecording = false
+        stopRecordingReason = ""
         recordedFileSize = 0
         recordedStartTimestamp = System.currentTimeMillis()
         this.bufferedOutputStream = bufferedOutputStream
@@ -215,13 +225,18 @@ class Scheduler(
             val waitStartMs = System.currentTimeMillis()
             val packet = source.getPacket(1000)
             if (packet == null && !stopRequested) {
+                val firstWait = gapMs == 0L
                 gapMs += System.currentTimeMillis() - waitStartMs
                 if (gapMs < source.maxPacketGapMs) {
-                    Log.w(LOGTAG, "run: no packet for $gapMs ms - waiting (up to ${source.maxPacketGapMs} ms)")
+                    // once per gap, and its end below
+                    if (firstWait) Log.w(LOGTAG, "run: no packet for $gapMs ms - waiting (up to ${source.maxPacketGapMs} ms)")
                     continue
                 }
             }
-            if (packet != null) gapMs = 0
+            if (packet != null && gapMs > 0) {
+                Log.i(LOGTAG, "run: packets again after a gap of $gapMs ms")
+                gapMs = 0
+            }
             if (packet == null) {
                 if (stopRequested) {
                     // Expected: a stop was already requested (e.g. user pressed Stop), which
@@ -254,23 +269,21 @@ class Scheduler(
                 if(counter % 100 == 0L) onFileSizeUpdate?.let { it(recordedFileSize) }
                 // check if recording should stop:
                 maxRecordingTime?.let { if(it <= (System.currentTimeMillis()-recordedStartTimestamp)) {
-                        Log.i(LOGTAG, "run: Max Recording Time reached!")
-                        stopRecording()
+                        stopRecording("time limit of ${it / 1000} s reached")
                     }
                 }
                 maxRecordingFileSize?.let { if(it <= recordedFileSize) {
-                        Log.i(LOGTAG, "run: Max Recording File Size reached!")
-                        stopRecording()
+                        stopRecording("size limit of ${it / 1024 / 1024} MB reached")
                     }
                 }
                 if (stopRecording) {
                     try {
                         bufferedOutputStream!!.close()
                     } catch (e: IOException) {
-                        Log.e(LOGTAG, "run: Error while closing output stream (recording): " + e.message)
+                        Log.e(LOGTAG, "run: Error while closing output stream (recording): $e")
                     }
                     bufferedOutputStream = null
-                    Log.i(LOGTAG, "run: Recording stopped.")
+                    Log.i(LOGTAG, "run: Recording stopped ($stopRecordingReason): ${recordingSummary()}")
                     onRecordingStopped?.let { it(recordedFileSize) }
                 }
                 counter++
@@ -286,7 +299,8 @@ class Scheduler(
                 if (demodBuffer != null) {
                     deliverToDemodulator(packet, demodBuffer)
                 } else {
-                    Log.d(LOGTAG, "run: Flush the demod queue because demodulator is too slow!")
+                    // the overload log (OverloadLog) tells the episode; this is per packet
+                    demodQueueFlushes.log(Log.DEBUG, "run: Flush the demod queue because demodulator is too slow!")
                     var flushed = 0L
                     var flushedNs = nsPerPacket.toLong() // this packet doesn't reach the demodulator either
                     generateSequence { demodOutputQueue.poll() }
@@ -317,10 +331,10 @@ class Scheduler(
             try {
                 bufferedOutputStream!!.close()
             } catch (e: IOException) {
-                Log.e(LOGTAG, "run: Error while closing output stream (cleanup)(recording): " + e.message)
+                Log.e(LOGTAG, "run: Error while closing output stream (cleanup)(recording): $e")
             }
             bufferedOutputStream = null
-            Log.i(LOGTAG, "run: Recording stopped (Scheduler shutting down).")
+            Log.i(LOGTAG, "run: Recording stopped (the analyzer stopped): ${recordingSummary()}")
             onRecordingStopped?.let { it(recordedFileSize) }
         }
         Log.i(LOGTAG, "Scheduler stopped. (Thread: " + this.name + ")")

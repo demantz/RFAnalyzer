@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.digiext
 
 import android.content.Context
+import android.util.Log
 import androidx.compose.runtime.mutableStateOf
 import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.database.AppStateRepository
@@ -13,7 +14,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 /**
  * <h1>RF Analyzer - Digital Availability</h1>
@@ -193,6 +197,19 @@ class DigitalExtensionStatus(
     val status: StateFlow<DigitalStatus> = combine(availability, needed, connectionState, trialSecondsLeft) { availability, needed, connection, trialLeft ->
         DigitalStatus(availability, if (availability.decodes) linkOf(needed, connection) else DigitalLink.IDLE, trialLeft)
     }.stateIn(scope, SharingStarted.Eagerly, DigitalStatus(availability.value))
+
+    init {
+        // What the user sees, once per change (not the trial's seconds, which count every second)
+        scope.launch {
+            status.map { it.copy(trialSecondsLeft = null) }.distinctUntilChanged().collect { s ->
+                Log.i(TAG, "status: ${s.availability}, ${s.link}" + (s.notice()?.let { " - notice: ${it.title}" } ?: ""))
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "DigitalExtensionStatus"
+    }
 }
 
 /** What the user can do about a [DigitalNotice]. */

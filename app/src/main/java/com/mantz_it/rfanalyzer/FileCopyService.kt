@@ -15,9 +15,11 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.mantz_it.rfanalyzer.util.LogPrivacy
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
+import java.io.IOException
 import kotlin.math.max
 
 /**
@@ -96,7 +98,8 @@ class FileCopyService : Service() {
         val srcPath = intent.getStringExtra(EXTRA_SRC_PATH) ?: return
         val destUri = intent.getParcelableExtra<Uri>(EXTRA_DEST_URI) ?: return
         val srcFile = File(srcPath)
-        Log.d(TAG, "startCopy: Copying file from $srcPath to $destUri")
+        Log.i(TAG, "startCopy: ${srcFile.name} (${srcFile.length()} bytes) to ${LogPrivacy.uri(destUri)}")
+        val startedMs = System.currentTimeMillis()
 
         startForeground(NOTIFICATION_ID, buildNotification(0, srcFile.name, true))
 
@@ -106,15 +109,15 @@ class FileCopyService : Service() {
                 copyFileWithProgress(srcFile, destUri)
                 stopForeground(STOP_FOREGROUND_DETACH)
                 showCompletedNotification()
-                Log.d(TAG, "startCopy: Copy completed")
+                Log.i(TAG, "startCopy: copied ${srcFile.name} in ${(System.currentTimeMillis() - startedMs) / 1000} s")
             } catch (e: CancellationException) {
-                Log.d(TAG, "startCopy: Copy cancelled")
+                Log.i(TAG, "startCopy: cancelled after ${(System.currentTimeMillis() - startedMs) / 1000} s")
                 stopForeground(STOP_FOREGROUND_DETACH)
                 showCancelledNotification()
             } catch (e: Exception) {
                 stopForeground(STOP_FOREGROUND_DETACH)
                 showErrorNotification(e.message ?: "Unknown error")
-                Log.e(TAG, "startCopy: Error during copy: ${e.message}")
+                Log.e(TAG, "startCopy: Error during copy: $e")
             } finally {
                 FileCopyState.isRunning.value = false
                 stopSelf()
@@ -134,7 +137,8 @@ class FileCopyService : Service() {
         var lastProgressUpdate = Long.MIN_VALUE
         val progressStep = max(totalBytes / 100, 50*1024*1024) // every 1 %, but at most every 50 MB (files below 5 GB)
 
-        contentResolver.openOutputStream(destUri)?.use { output ->
+        // null: nothing would be copied, and the copy reported as done
+        (contentResolver.openOutputStream(destUri) ?: throw IOException("the file's provider gave no stream")).use { output ->
             srcFile.inputStream().use { input ->
                 while (true) {
                     currentCoroutineContext().ensureActive()

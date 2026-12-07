@@ -1,5 +1,6 @@
 package com.mantz_it.rfanalyzer.source
 
+import android.util.Log
 import com.mantz_it.libhackrf.HackrfDevice
 
 /**
@@ -59,7 +60,33 @@ class HackrfSource : UsbSdrSource<HackrfDevice>(UsbSdrType.HACKRF, TAG, Signed8B
             device?.setAntennaEnable(value)
         }
 
+    // The board's name from the device ("HackRF One", "HackRF Pro"), null while not open
+    private var boardName: String? = null
+
     override fun openDevice(fd: Int) = HackrfDevice.open(fd)
+
+    override fun onDeviceOpened(device: HackrfDevice) {
+        val info = device.getDeviceInfo()
+        boardName = info?.first
+        Log.i(TAG, "open: ${info?.first ?: "HackRF"}: ${info?.second ?: "no device info"}")
+    }
+
+    override fun onDeviceClosed() {
+        boardName = null
+    }
+
+    override fun settingsDescription() =
+        "LNA $lnaGain dB, VGA $vgaGain dB, amp ${if (ampEnabled) "on" else "off"}, antenna power ${if (antennaPowerEnabled) "on" else "off"}"
+
+    // Two looks 50 ms apart while the firmware streams: whether its counters move tells whether
+    // the radio produces samples (M0) and whether they leave over USB (M4).
+    override fun streamDiagnostics(device: HackrfDevice): String? {
+        val first = device.getM0State() ?: return null
+        if (first.unavailable != null || first.activeMode != 2 /* RX */) return first.describe()
+        Thread.sleep(50)
+        val second = device.getM0State() ?: return first.describe()
+        return second.describe(first, 50)
+    }
 
     override var sampleRate: Int
         get() = super.sampleRate
@@ -85,7 +112,7 @@ class HackrfSource : UsbSdrSource<HackrfDevice>(UsbSdrType.HACKRF, TAG, Signed8B
     }
 
     override val name: String
-        get() = "HackRF"
+        get() = boardName ?: "HackRF"
 
     override val maxFrequency: Long
         get() = MAX_FREQUENCY + frequencyOffset

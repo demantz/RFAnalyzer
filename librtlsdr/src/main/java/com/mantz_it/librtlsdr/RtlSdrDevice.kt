@@ -56,7 +56,7 @@ class RtlSdrDevice private constructor(private var nativeDevicePtr: Long) : Samp
     private external fun nativeSetDirectSampling(nativePtr: Long, mode: Int): Int
     private external fun nativeSetBiasTee(nativePtr: Long, on: Boolean): Int
     private external fun nativeGetTunerType(nativePtr: Long): Int
-    private external fun nativeIsBlogV4(nativePtr: Long): Boolean
+    private external fun nativeIsDongleModel(nativePtr: Long, manufacturer: String, product: String): Boolean
     private external fun nativeGetTunerGains(nativePtr: Long, gains: MutableList<Int>): Int
     private external fun nativeStartRX(nativePtr: Long): Int
     private external fun nativeStopRX(nativePtr: Long): Int
@@ -168,13 +168,24 @@ class RtlSdrDevice private constructor(private var nativeDevicePtr: Long) : Samp
         return nativeGetTunerType(nativeDevicePtr)
     }
 
-    // Whether the opened device is an RTL-SDR Blog V4 (librtlsdr checks its USB manufacturer
-    // and product strings).
-    fun isBlogV4(): Boolean {
-        if (nativeDevicePtr == 0L) {
-            return false
+    /** The RTL-SDR Blog models librtlsdr handles itself (HF upconverter, input switching), told
+     *  apart by the USB manufacturer and product strings in their EEPROM. */
+    enum class BlogModel(val product: String) {
+        V4("Blog V4"),
+        V4L("Blog V4L");
+
+        companion object {
+            const val MANUFACTURER = "RTLSDRBlog"
         }
-        return nativeIsBlogV4(nativeDevicePtr)
+    }
+
+    // The RTL-SDR Blog model of the opened device (the same check librtlsdr makes), null for
+    // any other dongle.
+    fun getBlogModel(): BlogModel? {
+        if (nativeDevicePtr == 0L) {
+            return null
+        }
+        return BlogModel.entries.firstOrNull { nativeIsDongleModel(nativeDevicePtr, BlogModel.MANUFACTURER, it.product) }
     }
 
     fun getTunerGains(): List<Int> {

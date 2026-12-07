@@ -25,6 +25,9 @@ object SharedFiles {
     fun newFile(context: Context, prefix: String, suffix: String): File =
         File.createTempFile(prefix.padEnd(3, '_'), suffix, directory(context))
 
+    /** A file named [name] in cache/shared/ (replaced if it exists), to be written and then shared. */
+    fun named(context: Context, name: String): File = File(directory(context), name).apply { delete() }
+
     /** A copy of [source] in cache/shared/, under its own name - what is shared is the file as it is now. */
     fun copyOf(context: Context, source: File): File =
         source.copyTo(File(directory(context), source.name), overwrite = true)

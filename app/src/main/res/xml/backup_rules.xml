@@ -15,7 +15,7 @@
         missing after a restore are removed at start (MainViewModel.checkRecordingsAtStart).
       - digital_packets_db: the decoded-packet history. It grows far past the quota, and what was
         received says where the receiver was.
-      - rfanalyzer.log: the app's log file.
+      - rfanalyzer.log, rfanalyzer.previous.log: the app's log files.
 -->
 <full-backup-content>
     <exclude domain="file" path="datastore/rf_analyzer_private.preferences_pb" />
@@ -23,6 +23,7 @@
     <exclude domain="file" path="datastore/rf_analyzer_private.preferences_pb.tmp" />
     <exclude domain="file" path="recordings/" />
     <exclude domain="file" path="rfanalyzer.log" />
+    <exclude domain="file" path="rfanalyzer.previous.log" />
     <exclude domain="database" path="digital_packets_db" />
     <exclude domain="database" path="digital_packets_db-wal" />
     <exclude domain="database" path="digital_packets_db-shm" />

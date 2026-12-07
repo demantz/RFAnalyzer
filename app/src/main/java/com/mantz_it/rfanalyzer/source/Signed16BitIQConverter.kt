@@ -49,7 +49,7 @@ class Signed16BitIQConverter(
         try {
             NativeIQMixer16()
         } catch (e: Throwable) {
-            Log.w(LOGTAG, "Native IQMixer16 unavailable, falling back to Kotlin implementation: ${e.message}")
+            Log.w(LOGTAG, "Native IQMixer16 unavailable, falling back to Kotlin implementation: $e")
             null
         }
     }

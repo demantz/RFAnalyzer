@@ -175,7 +175,7 @@ object MeshCoreChannelRegistry {
                 dictionaryBuckets = bucket(channels)
                 Log.i(TAG, "Loaded ${channels.size} MeshCore dictionary channels into ${dictionaryBuckets.size} buckets")
             } catch (e: Exception) {
-                Log.w(TAG, "MeshCore channel dictionary not loaded ($DICTIONARY_ASSET): ${e.message}")
+                Log.w(TAG, "MeshCore channel dictionary not loaded ($DICTIONARY_ASSET): $e")
             } finally {
                 dictionaryLoaded.complete(Unit)
             }

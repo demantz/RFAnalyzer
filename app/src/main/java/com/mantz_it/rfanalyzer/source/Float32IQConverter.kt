@@ -37,7 +37,7 @@ class Float32IQConverter(
         try {
             NativeIQMixerFloat()
         } catch (e: Throwable) {
-            Log.w(LOGTAG, "Native IQMixerFloat unavailable, falling back to Kotlin implementation: ${e.message}")
+            Log.w(LOGTAG, "Native IQMixerFloat unavailable, falling back to Kotlin implementation: $e")
             null
         }
     }

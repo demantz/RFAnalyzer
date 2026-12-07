@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.analyzer
 
 import android.util.Log
+import com.mantz_it.rfanalyzer.util.RateLimitedLog
 import com.mantz_it.nativedsp.NativeDsp
 import com.mantz_it.rfanalyzer.database.GlobalPerformanceData
 import java.util.concurrent.atomic.AtomicInteger
@@ -171,10 +172,16 @@ class FftProcessor(
         LockSupport.unpark(this) // don't sit out the rest of a frame period (up to 1 s at low fps)
     }
 
+    // per frame or packet: the first, then at most one line per 10 s
+    private val addSamplesErrors = RateLimitedLog(LOGTAG)
+    private val fftErrors = RateLimitedLog(LOGTAG)
+
     fun putNewFftSamples(samples: FloatArray, count: Int) {
         val ret = nativeDsp.addNewSamples(samples, count)
-        if (ret < 0) {
-            Log.e(LOGTAG, "putNewFftSamples: error=${availableSamples.get()}")
+        if (ret == -1) {
+            // not initialized: the processor ended (a stop) while the Scheduler hands on its last packet
+        } else if (ret < 0) {
+            addSamplesErrors.e("putNewFftSamples: native error $ret")
         } else {
             if (ret >= FFT_BUFFER_CAPACITY) GlobalPerformanceData.incrementCounter("fft.ringOverflows")
             availableSamples.set(ret)
@@ -284,7 +291,7 @@ class FftProcessor(
                 LockSupport.parkNanos(missingNs.coerceIn(1_000_000L, 50_000_000L))
                 continue
             } else if (actualConsumedSamples < 0) {
-                Log.e(LOGTAG, "run: nativePerformWindowedFftAndReturnMag returned error code $actualConsumedSamples")
+                fftErrors.e("run: nativePerformWindowedFftAndReturnMag returned error code $actualConsumedSamples")
                 LockSupport.parkNanos(10_000_000L) // don't spin on a persistent error
                 continue
             } else if (actualConsumedSamples != hop) {

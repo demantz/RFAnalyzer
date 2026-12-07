@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.digiext
 
 import android.util.Log
+import com.mantz_it.rfanalyzer.util.RateLimitedLogs
 import com.mantz_it.rfanalyzer.digiext.db.CaptureSessionRepository
 import com.mantz_it.rfanalyzer.digiext.db.DigitalExtensionDatabase
 import com.mantz_it.rfanalyzer.digiext.db.DigitalFilter
@@ -318,6 +319,9 @@ class DigitalExtensionRepository @Inject constructor(
     // Entry points (called on the Binder callback thread - must never block)
     // ------------------------------------------------------------------
 
+    // A bug that throws on every packet of a mode: its first stack trace, then one per 10 s
+    private val interpretErrors = RateLimitedLogs(TAG)
+
     /** Interprets [packet], publishes it to the live ticker and submits it - the fold runs later,
      *  on the writer coroutine. */
     fun onPacket(packet: DigitalPacket) {
@@ -326,10 +330,10 @@ class DigitalExtensionRepository @Inject constructor(
         val interpreted = try {
             interpret(packet, packets.frequencyOrChannel(packet.frequencyHz))
         } catch (e: Exception) {
-            Log.e(TAG, "Could not interpret a ${packet.mode} packet", e)
+            interpretErrors.of(packet.mode).e("Could not interpret a ${packet.mode} packet", e)
             return
         } catch (e: StackOverflowError) {
-            Log.e(TAG, "Could not interpret a ${packet.mode} packet", e)
+            interpretErrors.of(packet.mode).e("Could not interpret a ${packet.mode} packet", e)
             return
         }
         if (interpreted.discarded) return

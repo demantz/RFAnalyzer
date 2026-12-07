@@ -43,6 +43,13 @@ class SampleBufferPool(bufferSize: Int, poolSize: Int = DEFAULT_POOL_SIZE) {
     val emptyBufferStalls = AtomicLong(0)
     val emptyBufferStallNs = AtomicLong(0)
 
+    /** Transfers the driver dropped because no buffer came back within [EMPTY_BUFFER_WAIT_MS]. */
+    val exhaustedDrops = AtomicLong(0)
+
+    /** Buffers and bytes the driver delivered (for the stream statistics in the log). */
+    val deliveredBuffers = AtomicLong(0)
+    val deliveredBytes = AtomicLong(0)
+
     /** The driver's cumulative count of samples it dropped in the current stream (0 if it doesn't report drops). */
     @Volatile
     var droppedSamples: Long = 0
@@ -59,6 +66,7 @@ class SampleBufferPool(bufferSize: Int, poolSize: Int = DEFAULT_POOL_SIZE) {
         val buffer = available.poll(EMPTY_BUFFER_WAIT_MS, TimeUnit.MILLISECONDS)
         emptyBufferStalls.incrementAndGet()
         emptyBufferStallNs.addAndGet(System.nanoTime() - startNs)
+        if (buffer == null) exhaustedDrops.incrementAndGet()
         return buffer
     }
 
@@ -66,6 +74,8 @@ class SampleBufferPool(bufferSize: Int, poolSize: Int = DEFAULT_POOL_SIZE) {
     fun putFilled(buffer: ByteArray, validByteCount: Int, droppedSamples: Long) {
         validByteCounts[buffer] = validByteCount
         this.droppedSamples = droppedSamples
+        deliveredBuffers.incrementAndGet()
+        deliveredBytes.addAndGet(validByteCount.toLong())
         filled.offer(buffer) // never full: it can hold every buffer of the pool
     }
 

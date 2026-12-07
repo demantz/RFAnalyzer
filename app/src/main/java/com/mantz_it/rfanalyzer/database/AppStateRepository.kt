@@ -144,6 +144,8 @@ class AppStateRepository @Inject constructor(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Every Setting, in the order they are created - for nonDefaultSettings(). Before the first one.
+    private val registeredSettings = mutableListOf<Setting<*>>()
 
     // General App State
     val welcomeScreenFinished = Setting("welcomeScreenFinished", false, scope, dataStore)
@@ -808,6 +810,23 @@ class AppStateRepository @Inject constructor(
         }
     }
 
+    /**
+     * For a support log: every setting that differs from its default - numbers, switches and
+     * choices only. Free text and string lists (names, hosts, search terms, MeshCore channel keys)
+     * never; neither the private settings nor map positions ([Setting.isPrivate]).
+     */
+    fun nonDefaultSettings(): List<String> = registeredSettings
+        .filter { !it.isPrivate && it.value != it.defaultValue }
+        .mapNotNull { setting ->
+            val text = when (val v = setting.value) {
+                is Boolean, is Int, is Long, is Float, is Enum<*> -> v.toString()
+                is List<*> -> if (v.all { it is Number }) v.joinToString(",", "[", "]") else null
+                else -> null
+            }
+            text?.let { "${setting.key}=$it" }
+        }
+        .sorted()
+
     open class State<T>(initialValue: T) {
         protected val flow = MutableStateFlow(initialValue)
         val stateFlow: StateFlow<T>
@@ -841,6 +860,12 @@ class AppStateRepository @Inject constructor(
         // another key in another unit. Read while keyName holds no value yet.
         private val legacyKey: Pair<String, (T) -> T>? = null,
     ) : MutableState<T>(default) {
+        val key: String get() = keyName
+        val defaultValue: T = default
+        /** Never in a support log: the private store's (location, password, where a map looked)
+         *  and every map's camera position. */
+        val isPrivate: Boolean = (dataStore === privateDataStore && privateDataStore !== this@AppStateRepository.dataStore) ||
+            keyName in PrivateSettings.KEYS || keyName in PrivateSettings.KEYS.map { it.removeSuffix("Enum") } || "mapCamera" in keyName
         val initializationFinished = CompletableDeferred<Unit>()
         suspend fun awaitInitialized() {
             initializationFinished.await()
@@ -858,6 +883,7 @@ class AppStateRepository @Inject constructor(
         } as Preferences.Key<T>?
 
         init {
+            registeredSettings.add(this)
             val key: Preferences.Key<T>? = primitiveKey(keyName, default)
 
             scope.launch {

@@ -7,9 +7,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -76,6 +78,20 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
         // stop without reporting it, so the gap stays bounded.
         const val NETWORK_MAX_PACKET_GAP_MS = 15_000
 
+        // How long connect() waits for rtl_tcp's 12-byte header once the TCP connection is up.
+        // rtl_tcp 2.0.x looks the client's address up in reverse DNS before it sends the header:
+        // where that lookup times out, the header comes 5-20 s late (GitHub issue #97). After a
+        // previous client, rtl_tcp first ends that session (~1 s), and while another client is
+        // connected it doesn't answer at all. gqrx and SDR++ wait without a limit.
+        const val HEADER_TIMEOUT_MS = 30_000
+        // After this long without the header the user is told what the start waits for.
+        private const val HEADER_NOTICE_MS = 3_000
+        // The socket's read timeout while waiting for the header: how soon a stop request is seen.
+        private const val HEADER_POLL_MS = 250
+        // The socket's read timeout while streaming (ReceiverThread).
+        private const val STREAM_READ_TIMEOUT_MS = 1000
+        private const val HEADER_SIZE = 12
+
         /** A command: its code and a 32-bit argument, big-endian (rtl_tcp's 5-byte format). */
         private fun command(command: Int, arg: Int) = byteArrayOf(
             command.toByte(), (arg shr 24).toByte(), (arg shr 16).toByte(), (arg shr 8).toByte(), arg.toByte())
@@ -87,6 +103,23 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
         private fun commandName(command: ByteArray?): String {
             val code = command?.get(0)?.toInt() ?: return "(null)"
             return COMMAND_NAME.getOrElse(code) { "0x%02x".format(code) }
+        }
+
+        /** A command's 32-bit argument (big-endian, after the code), for the log. */
+        private fun commandArgument(command: ByteArray): Int =
+            ByteBuffer.wrap(command, 1, 4).int
+
+        /** Why a connect failed, in words for the user and the log. */
+        internal fun connectFailureCause(e: IOException?): String {
+            val msg = e?.message.orEmpty()
+            return when {
+                e == null || e is SocketTimeoutException -> "no answer"
+                msg.contains("ECONNREFUSED") || msg.contains("refused", ignoreCase = true) -> "connection refused"
+                e is NoRouteToHostException || msg.contains("EHOSTUNREACH") -> "no route to host"
+                msg.contains("ENETUNREACH") -> "network unreachable"
+                msg.contains("EACCES") || msg.contains("EPERM") -> "not permitted"
+                else -> e.javaClass.simpleName
+            }
         }
     }
 
@@ -111,6 +144,7 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
     private val stallTracker = SourceStallTracker()
     private var directSamplingMode = 0     // 0 = off; 1 = I; 2 = Q
     private val iqConverter: IQConverter = Unsigned8BitIQConverter()
+    internal var headerTimeoutMs = HEADER_TIMEOUT_MS // tests shorten it
 
     /** Forwards an error message to the callback. */
     private fun reportError(msg: String) {
@@ -270,7 +304,7 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
         return try {
             queue.poll(timeout.toLong(), TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
-            Log.e(LOGTAG, "getPacket: Interrupted while polling packet from queue: ${e.message}")
+            Log.e(LOGTAG, "getPacket: Interrupted while polling packet from queue: $e")
             null
         }
     }
@@ -300,7 +334,7 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
                 thread.join()
                 Log.d(LOGTAG, "stopSampling: receiver thread successfully joined")
             } catch (e: InterruptedException) {
-                Log.w(LOGTAG, "stopSampling: Interrupted while joining receiver thread: ${e.message}")
+                Log.w(LOGTAG, "stopSampling: Interrupted while joining receiver thread: $e")
             }
         }
         receiverThread = null
@@ -332,6 +366,8 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
             var index = 0
             name = "Thread-Rtlsdr-ReceiverThread-${System.currentTimeMillis()}"
             Log.i(LOGTAG, "ReceiverThread started (Thread: $name)")
+            val stats = StreamStats().apply { start() }
+            var stallLogged = false // "no data for 2 s" logged for the current gap
 
             while (!stopRequested) {
                 try {
@@ -353,13 +389,24 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
 
                     // Read into the buffer from the input stream:
                     val bytesRead = input.read(buffer, index, buffer.size - index)
-                    if (bytesRead <= 0) {
-                        Log.e(LOGTAG, "ReceiverThread: Couldn't read data from input stream. stop.")
+                    if (bytesRead < 0) {
+                        // The server ended the connection (rtl_tcp stopped, its device failed, the
+                        // server's host went away): reported now, not when the Scheduler gives up.
+                        if (!stopRequested) {
+                            Log.w(LOGTAG, "ReceiverThread: rtl_tcp at $ipAddress:$port closed the connection: ${stats.summary(currentSampleRate, 2)}")
+                            reportError("rtl_tcp at $ipAddress:$port closed the connection")
+                        }
                         break
+                    }
+                    if (stallLogged) {
+                        stallLogged = false
+                        Log.i(LOGTAG, "ReceiverThread: data from rtl_tcp again after ${stats.msWithoutPacket()} ms")
                     }
                     index += bytesRead
                     if (index == buffer.size) {
                         // buffer is full. Send it to the queue:
+                        val firstMs = stats.onPacket(buffer.size)
+                        if (firstMs >= 0) Log.i(LOGTAG, "ReceiverThread: first samples $firstMs ms after the start")
                         queue.offer(buffer)
                         buffer = null
                     }
@@ -367,13 +414,18 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
                     // No samples for a second (the socket's timeout): a network stall, or the stop
                     // request this loop checks now. How long a stall may last is the Scheduler's
                     // call (maxPacketGapMs) - it stops the analyzer when the server stays silent.
+                    if (!stallLogged && !stopRequested && stats.msWithoutPacket() >= 2000) {
+                        stallLogged = true
+                        Log.w(LOGTAG, "ReceiverThread: no data from rtl_tcp for ${stats.msWithoutPacket()} ms " +
+                                "(${if (stats.packets == 0L) "since the start" else "after ${stats.packets} packets"}) - network stall?")
+                    }
                     continue
                 } catch (e: InterruptedException) {
-                    Log.e(LOGTAG, "ReceiverThread: Interrupted while waiting: ${e.message}")
+                    Log.e(LOGTAG, "ReceiverThread: Interrupted while waiting: $e")
                     break
                 } catch (e: IOException) {
                     if (stopRequested) break // the socket closed under a stop: no error
-                    Log.e(LOGTAG, "ReceiverThread: Error while reading from socket: ${e.message}")
+                    Log.e(LOGTAG, "ReceiverThread: Error while reading from socket: $e (${stats.summary(currentSampleRate, 2)})")
                     reportError("Error while receiving samples.")
                     break
                 }
@@ -381,7 +433,8 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
             stopRequested = true
             // still holding a buffer: return it to the pool
             buffer?.let { returnQueue.offer(it) }
-            Log.i(LOGTAG, "ReceiverThread stopped (Thread: $name)")
+            Log.i(LOGTAG, "ReceiverThread stopped: ${stats.summary(currentSampleRate, 2)}" +
+                    (if (receiveStalls.get() > 0) ", ${receiveStalls.get()} waits for a free buffer (${receiveStallNs.get() / 1_000_000} ms)" else ""))
         }
     }
 
@@ -403,9 +456,8 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
 
         /** Schedules [command] (5 bytes, see the rtl_tcp documentation); false if the queue is full. */
         fun executeCommand(command: ByteArray): Boolean {
-            Log.d(LOGTAG, "executeCommand: Queuing command: ${commandName(command)}")
             if (commandQueue.offer(command)) return true
-            Log.e(LOGTAG, "executeCommand: command queue is full!")
+            Log.e(LOGTAG, "executeCommand: command queue is full! (${commandName(command)} dropped)")
             return false
         }
 
@@ -415,23 +467,37 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
             frequencyChangeCommandQueue.offer(command) // will always work
         }
 
-        /** Sets up the connection to the rtl_tcp instance (called from run()). */
-        private fun connect(timeoutMillis: Int): Boolean {
+        /**
+         * Sets up the connection to the rtl_tcp instance (called from run()): null once connected,
+         * else the error for the user (not reported if a stop request came meanwhile).
+         */
+        private fun connect(timeoutMillis: Int): String? {
+            val failed = "Couldn't connect to rtl_tcp instance"
             if (socket != null) {
                 Log.e(LOGTAG, "connect: Socket is still connected")
-                return false
+                return failed
             }
             try {
-                val timeoutTime = System.currentTimeMillis() + timeoutMillis
+                val startMs = System.currentTimeMillis()
+                val timeoutTime = startMs + timeoutMillis
+                var attempts = 0
+                var lastError: IOException? = null
                 while (!stopRequested && socket == null && System.currentTimeMillis() < timeoutTime) {
                     try {
                         val s = Socket()
-                        val sockAddr = InetSocketAddress(ipAddress, port)
-                        Log.d(LOGTAG, "CommandThread: (connect) connecting to $sockAddr")
+                        val sockAddr = InetSocketAddress(ipAddress, port) // resolves the name
+                        attempts++
                         s.connect(sockAddr, 500)
                         socket = s
+                    } catch (e: UnknownHostException) {
+                        // the name doesn't resolve: no use trying again for seconds
+                        Log.e(LOGTAG, "CommandThread: (connect) Unknown host: $ipAddress ($e)")
+                        return "Unknown host: $ipAddress"
                     } catch (e: IOException) {
-                        Log.d(LOGTAG, "CommandThread: (connect) IOException: ${e.message}")
+                        // a server that isn't up yet may come: retried until the timeout
+                        if (lastError == null) Log.i(LOGTAG, "CommandThread: (connect) $ipAddress:$port: ${connectFailureCause(e)} ($e) - " +
+                                "trying again for ${timeoutMillis / 1000} s")
+                        lastError = e
                         socket = null
                     }
                     sleep(100)
@@ -439,45 +505,38 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
                 val s = socket
                 if (s == null) {
                     if (stopRequested) Log.i(LOGTAG, "CommandThread: (connect) command thread stopped while connecting.")
-                    else Log.e(LOGTAG, "CommandThread: (connect) hit timeout")
-                    return false
+                    else {
+                        Log.e(LOGTAG, "CommandThread: (connect) no connection to $ipAddress:$port within $timeoutMillis ms " +
+                                "($attempts attempts, last: ${connectFailureCause(lastError)})")
+                        return "Couldn't connect to rtl_tcp at $ipAddress:$port (${connectFailureCause(lastError)})"
+                    }
+                    return failed
                 }
+                val connectedMs = System.currentTimeMillis() - startMs
 
-                // Set socket options:
                 s.tcpNoDelay = true
-                s.soTimeout = 1000
-
                 val input = s.getInputStream()
                 inputStream = input
                 outputStream = s.getOutputStream()
-                val buffer = ByteArray(4)
 
-                // Read magic value:
-                if (input.read(buffer, 0, buffer.size) != buffer.size) {
-                    Log.e(LOGTAG, "CommandThread: (connect) Could not read magic value")
-                    return false
-                }
-                magic = String(buffer, Charsets.US_ASCII)
-
-                // Read tuner type:
-                if (input.read(buffer, 0, buffer.size) != buffer.size) {
-                    Log.e(LOGTAG, "CommandThread: (connect) Could not read tuner type")
-                    return false
-                }
-                tuner = buffer[3].toInt()
+                // rtl_tcp's header: magic value, tuner type, gain count (4 bytes each, big-endian)
+                val header = ByteArray(HEADER_SIZE)
+                s.soTimeout = HEADER_POLL_MS
+                readHeader(input, header)?.let { return it }
+                s.soTimeout = STREAM_READ_TIMEOUT_MS
+                magic = String(header, 0, 4, Charsets.US_ASCII)
+                tuner = header[7].toInt()
+                val headerHex = header.joinToString(" ") { "%02x".format(it) }
                 if (tuner <= 0 || tuner >= TUNER_STRING.size) {
-                    Log.e(LOGTAG, "CommandThread: (connect) Invalid tuner type")
-                    return false
+                    // not rtl_tcp (another server on that port), or a server variant this app doesn't know
+                    Log.e(LOGTAG, "CommandThread: (connect) Invalid tuner type $tuner in the header from $ipAddress:$port: $headerHex")
+                    return "$ipAddress:$port is not an rtl_tcp server, or one this app doesn't know (tuner type $tuner)"
                 }
-
-                // Read gain count (only logged)
-                if (input.read(buffer, 0, buffer.size) != buffer.size) {
-                    Log.e(LOGTAG, "CommandThread: (connect) Could not read gain count")
-                    return false
-                }
+                if (magic != "RTL0") Log.w(LOGTAG, "CommandThread: (connect) Unexpected magic \"$magic\" in the header: $headerHex")
 
                 Log.i(LOGTAG, "CommandThread: (connect) Connected to RTL-SDR (Tuner: ${TUNER_STRING[tuner]};  magic: $magic;  " +
-                        "gain count: ${buffer[3]}) at $ipAddress:$port")
+                        "gain count: ${header[11]}) at $ipAddress:$port - connected after $connectedMs ms, " +
+                        "header after ${System.currentTimeMillis() - startMs} ms")
 
                 // Update source name with the new information:
                 sourceName = "RTL-SDR (${TUNER_STRING[tuner]}) at $ipAddress:$port"
@@ -496,16 +555,51 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
                 executeCommand(command(RTL_TCP_COMMAND_SET_FREQ_CORR, frequencyCorrection))
                 executeCommand(command(RTL_TCP_COMMAND_SET_AGC_MODE, if (isAutomaticGainControl) 0x01 else 0x00))
                 executeCommand(command(RTL_TCP_COMMAND_SET_DIRECT_SAMPLING_MODE, directSamplingMode))
-                return true
-            } catch (e: UnknownHostException) {
-                Log.e(LOGTAG, "CommandThread: (connect) Unknown host: $ipAddress")
-                reportError("Unknown host: $ipAddress")
+                return null
             } catch (e: IOException) {
-                Log.e(LOGTAG, "CommandThread: (connect) Error while connecting to rtlsdr://$ipAddress:$port : ${e.message}")
+                Log.e(LOGTAG, "CommandThread: (connect) Error while connecting to rtlsdr://$ipAddress:$port : $e")
             } catch (e: InterruptedException) {
                 Log.e(LOGTAG, "CommandThread: (connect) Interrupted.")
             }
-            return false
+            return failed
+        }
+
+        /**
+         * Reads rtl_tcp's header into [header] (connect()): null once complete, else the error for
+         * the user. Waits up to [headerTimeoutMs] (see HEADER_TIMEOUT_MS), in short reads that see
+         * a stop request, and accepts the header in pieces.
+         */
+        private fun readHeader(input: InputStream, header: ByteArray): String? {
+            val startMs = System.currentTimeMillis()
+            var noticeSent = false
+            var index = 0
+            while (index < header.size) {
+                if (stopRequested) return "Stopped"
+                val waitedMs = System.currentTimeMillis() - startMs
+                if (waitedMs >= headerTimeoutMs) {
+                    Log.e(LOGTAG, "CommandThread: (connect) No header from rtl_tcp within $waitedMs ms ($index bytes): " +
+                            "another client connected, or a slow reverse DNS lookup of this device on the server")
+                    return "rtl_tcp at $ipAddress:$port sent no device info within ${headerTimeoutMs / 1000} s - is another client connected?"
+                }
+                if (!noticeSent && waitedMs >= HEADER_NOTICE_MS) {
+                    noticeSent = true
+                    Log.w(LOGTAG, "CommandThread: (connect) Still no header from rtl_tcp after $waitedMs ms")
+                    callback?.onIQSourceInformation(this@RtltcpSource,
+                        "rtl_tcp at $ipAddress:$port is slow to answer - waiting up to ${headerTimeoutMs / 1000} s")
+                }
+                try {
+                    val bytesRead = input.read(header, index, header.size - index)
+                    if (bytesRead < 0) {
+                        Log.e(LOGTAG, "CommandThread: (connect) rtl_tcp closed the connection after $index header bytes")
+                        return "rtl_tcp at $ipAddress:$port closed the connection"
+                    }
+                    index += bytesRead
+                } catch (_: SocketTimeoutException) {
+                    // nothing yet: check the stop request and the time, then go on waiting
+                }
+            }
+            if (noticeSent) Log.i(LOGTAG, "CommandThread: (connect) Header after ${System.currentTimeMillis() - startMs} ms")
+            return null
         }
 
         override fun run() {
@@ -514,11 +608,12 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
             var nextCommand: ByteArray? = null
 
             // "Device open": connect to the rtl_tcp instance and read its information
-            if (connect(5000)) { // 5 seconds timeout for tcp
+            val error = connect(5000) // 5 seconds timeout for tcp
+            if (error == null) {
                 callback?.onIQSourceReady(this@RtltcpSource)
             } else if (!stopRequested) {
-                Log.e(LOGTAG, "CommandThread: (open) connect reported error.")
-                reportError("Couldn't connect to rtl_tcp instance")
+                Log.e(LOGTAG, "CommandThread: (open) connect reported error: $error")
+                reportError(error)
                 stopRequested = true
             } // else: thread was stopped while connecting...
 
@@ -535,9 +630,11 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
                         ?: frequencyChangeCommandQueue.poll() // frequency changes only when nothing else waits
                         ?: continue
                     output.write(nextCommand)
-                    Log.d(LOGTAG, "CommandThread: Command was sent: ${commandName(nextCommand)}")
+                    // not the frequency: it changes continuously while the spectrum is dragged
+                    if (nextCommand[0].toInt() != RTL_TCP_COMMAND_SET_FREQUENCY)
+                        Log.d(LOGTAG, "CommandThread: sent ${commandName(nextCommand)} ${commandArgument(nextCommand)}")
                 } catch (e: IOException) {
-                    Log.e(LOGTAG, "CommandThread: Error while sending command (${commandName(nextCommand)}): ${e.message}")
+                    Log.e(LOGTAG, "CommandThread: Error while sending command (${commandName(nextCommand)}): $e")
                     reportError("Error while sending command: ${commandName(nextCommand)}")
                     break
                 } catch (e: InterruptedException) {
@@ -551,7 +648,7 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
             try {
                 socket?.close()
             } catch (e: IOException) {
-                Log.w(LOGTAG, "CommandThread: Error while closing the socket: ${e.message}")
+                Log.w(LOGTAG, "CommandThread: Error while closing the socket: $e")
             }
             socket = null
             inputStream = null

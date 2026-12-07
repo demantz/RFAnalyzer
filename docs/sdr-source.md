@@ -63,7 +63,8 @@ the current signal also causes an automatic retune of the device.
     The app limits the frequency values to the range of the connected SDR. The
     RTL-SDR is not limited (0 Hz to 3 GHz), because dongles differ so much; if
     the tuner chip can't receive the chosen frequency (e.g. below 24 MHz without
-    a Blog V4's upconverter or direct sampling), RF Analyzer says so once.
+    the upconverter of a Blog V4 or V4L, or direct sampling), RF Analyzer says
+    so once.
 
 ### Sample Rate
 

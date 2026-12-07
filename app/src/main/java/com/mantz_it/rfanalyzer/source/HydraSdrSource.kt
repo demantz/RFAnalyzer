@@ -74,6 +74,14 @@ class HydraSdrSource : UsbSdrSource<HydraSdrDevice>(UsbSdrType.HYDRASDR, TAG, Si
         device.setFrequency(frequency)
     }
 
+    override fun settingsDescription() = buildString {
+        val active = deviceInfo?.gains?.map { it.type }?.filter { isActiveGainType(it) }
+            ?: HydraSdrGainType.entries.filter { isActiveGainType(it) }
+        append(if (advancedGainEnabled) "manual gains " else "preset ")
+        append(active.joinToString { "$it ${getGain(it)}" })
+        append(", bias-T ").append(if (rfBias) "on" else "off").append(", RF port $rfPortIndex")
+    }
+
     override fun applySettings(device: HydraSdrDevice) {
         applyActiveGains()
         device.setRfBias(rfBias)

@@ -16,6 +16,7 @@ import androidx.core.net.toUri
 import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.network.readBytesLimited
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
+import com.mantz_it.rfanalyzer.util.LogPrivacy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.first
 import java.io.File
@@ -145,7 +146,7 @@ class StationImporterExporter @Inject constructor(
 
     // Export full DB into internal JSON (but only bookmarks, not other sources such as POTA, etc)
     suspend fun exportAll(outUri: Uri): Boolean {
-        Log.d(TAG, "exportAll: Exporting all bookmarks to $outUri")
+        Log.i(TAG, "exportAll: all bookmarks to ${LogPrivacy.uri(outUri)}")
         val cats = stationRepository.getAllBookmarkLists().first()
         val stations = stationRepository.getStationsBySource(SourceProvider.BOOKMARK).first()
         val bands = stationRepository.getAllBands().first()
@@ -166,7 +167,7 @@ class StationImporterExporter @Inject constructor(
 
     // Export selected stations bands and bookmarkLists
     suspend fun export(outUri: Uri, bookmarkLists: List<BookmarkList>, stations: List<Station>, bands: List<Band>): Boolean {
-        Log.d(TAG, "export: Exporting ${stations.size} stations, ${bands.size} bands, and ${bookmarkLists.size} to $outUri")
+        Log.i(TAG, "export: ${stations.size} stations, ${bands.size} bands and ${bookmarkLists.size} lists to ${LogPrivacy.uri(outUri)}")
         val exportContent = buildExportJson(bookmarkLists, stations, bands)
         return withContext(Dispatchers.IO) {
             saveFile(outUri, exportContent.toByteArray())
@@ -209,7 +210,7 @@ class StationImporterExporter @Inject constructor(
             try {
                 readFile(uri)
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to read file for URI: $uri", e)
+                Log.e(TAG, "Failed to read file for URI: ${LogPrivacy.uri(uri)}", e)
                 null
             }
         }
@@ -651,7 +652,14 @@ class StationImporterExporter @Inject constructor(
 
     private fun saveFile(uri: Uri, content: ByteArray): Boolean {
         return try {
-            context.contentResolver.openOutputStream(uri)?.use { it.write(content) }
+            // null: a provider without a stream - nothing could be written
+            val out = context.contentResolver.openOutputStream(uri)
+            if (out == null) {
+                Log.e(TAG, "saveFile: the file's provider gave no stream for ${LogPrivacy.uri(uri)}")
+                return false
+            }
+            out.use { it.write(content) }
+            Log.i(TAG, "saveFile: ${content.size} bytes written")
             true
         } catch (e: Exception) {
             Log.e(TAG, "saveFile: Exception while saving file: ${e.message}", e)

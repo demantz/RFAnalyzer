@@ -102,7 +102,7 @@ class RationalResampler(
                 }
                 NativeRationalResampler(interpolation, decimation, flatFirTaps, nt)
             } catch (e: Throwable) {
-                Log.w(LOGTAG, "Native resampler unavailable, falling back to Kotlin implementation: ${e.message}")
+                Log.w(LOGTAG, "Native resampler unavailable, falling back to Kotlin implementation: $e")
                 null
             }
         }
