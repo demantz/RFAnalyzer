@@ -20,6 +20,7 @@ import com.mantz_it.rfanalyzer_ipc.IqSharedMemoryRingReader
 import com.mantz_it.rfanalyzer_ipc.IqSharedMemoryRingWriter
 import com.mantz_it.rfanalyzer_ipc.SamplePacket
 import com.mantz_it.rfanalyzer_ipc.digiext.DemodStatus
+import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
 import com.mantz_it.rfanalyzer_ipc.digiext.DigitalPacket
 import com.mantz_it.rfanalyzer_ipc.digiext.Event
 import com.mantz_it.rfanalyzer_ipc.digiext.PipelineHealth
@@ -35,11 +36,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Module:      DigitalExtensionConnection.kt
  * Description: The Binder connection to the digital extension's service: checks without binding
- *              whether the installed extension can be used (signature, IPC protocol version), binds
- *              and starts it, passes it the demodulation configuration, exchanges IQ samples with
- *              it through the shared-memory rings and hands its packets, stream elements and
- *              demodulator status to the callbacks. [ExtensionConnectionState] is the connection
- *              health it reports.
+ *              whether the installed extension can be used (signature, IPC protocol version, the
+ *              modes it demodulates), binds and starts it, passes it the demodulation
+ *              configuration, exchanges IQ samples with it through the shared-memory rings and
+ *              hands its packets, stream elements and demodulator status to the callbacks.
+ *              [ExtensionConnectionState] is the connection health it reports.
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -81,6 +82,15 @@ class DigitalExtensionConnection(
         private const val SERVICE_PACKAGE = "com.mantz_it.rfanalyzer_digital"
         /** The protocol the extension speaks, in its service's manifest entry (see [checkPackage]). */
         private const val PROTOCOL_VERSION_META_DATA = "com.mantz_it.rfanalyzer_digital.IPC_PROTOCOL_VERSION"
+        /** The modes it demodulates, next to it (see [supportedModes]). */
+        private const val SUPPORTED_MODES_META_DATA = "com.mantz_it.rfanalyzer_digital.SUPPORTED_MODES"
+
+        /** The modes of IPC protocol 1: what an extension without [SUPPORTED_MODES_META_DATA]
+         *  (1.0beta1, 1.0beta2) demodulates. Fixed - a mode added to [DigitalMode] later is not in it. */
+        val IPC_V1_MODES: Set<DigitalMode> = setOf(
+            DigitalMode.FT8, DigitalMode.AX25, DigitalMode.RDS, DigitalMode.R09, DigitalMode.RTTY,
+            DigitalMode.PSK31, DigitalMode.ADSB, DigitalMode.POCSAG, DigitalMode.LORA,
+        )
 
         fun isDigitalExtensionPackageInstalled(context: Context): Boolean =
             try {
@@ -117,6 +127,31 @@ class DigitalExtensionConnection(
                 remoteVersion < IpcConstants.IPC_PROTOCOL_VERSION -> DigitalAvailability.UPDATE_EXTENSION
                 else -> DigitalAvailability.READY
             }
+        }
+
+        /**
+         * The modes the installed extension demodulates, read like [checkPackage] without binding.
+         * The parameters of any other mode would not unparcel there (the binding breaks and
+         * reconnecting gives up), so those modes are offered with a hint to update RFA Digital
+         * instead. Without an extension: every mode - [checkPackage] tells what is missing, and
+         * Google Play installs the newest one.
+         */
+        fun supportedModes(context: Context): Set<DigitalMode> {
+            if (!DigitalFeatures.inBuild || !isDigitalExtensionPackageInstalled(context)) return DigitalMode.entries.toSet()
+            return try {
+                val metaData = context.packageManager.getServiceInfo(ComponentName(SERVICE_PACKAGE, SERVICE_CLASS), PackageManager.GET_META_DATA).metaData
+                parseSupportedModes(metaData?.getString(SUPPORTED_MODES_META_DATA))
+            } catch (_: PackageManager.NameNotFoundException) {
+                DigitalMode.entries.toSet() // no such service: checkPackage asks for an update
+            }
+        }
+
+        /** [value]: the meta-data, comma-separated [DigitalMode] names. Missing (null): the modes
+         *  of IPC protocol 1. Names this app doesn't know (a newer extension's) are left out. */
+        internal fun parseSupportedModes(value: String?): Set<DigitalMode> {
+            if (value == null) return IPC_V1_MODES
+            val byName = DigitalMode.entries.associateBy { it.name }
+            return value.split(',').mapNotNullTo(mutableSetOf()) { byName[it.trim()] }
         }
 
         /** Installed extension's version name, or null when it isn't installed. Recorded per

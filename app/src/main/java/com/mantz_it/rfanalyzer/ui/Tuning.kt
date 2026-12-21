@@ -165,14 +165,24 @@ internal fun capabilityError(
 }
 
 /**
+ * The middle of a source's band that a demodulator's input is kept in when the source is tuned off
+ * the channel: every receiver's filters roll off towards the band's edges. With an SDRplay RSP1A at
+ * 4 MSps (2026-12-08), ADS-B's 2 MHz flush against the edge decoded 3 messages in 20 s, 100 kHz
+ * clear of it 78, 500 kHz 167; at 2.5 MSps flush 72, centred 188. Only ADS-B comes this close.
+ */
+internal const val USABLE_BAND_PERCENT = 80
+
+/**
  * The source/viewport/channel settings for [target] in [mode] (width [width]), given what is set
  * now. Never lowers the sample rate. The viewport stays as it is if the signal fits into it and it
  * is received; otherwise it moves to the signal with the mode's span, and the source is retuned only
  * if that viewport isn't received - then with the channel kept off the DC spike where the rate
  * leaves room for it (as MainViewModel.setChannelFrequency does with 2x the channel width), for a
- * source with one ([dcSpike]; a KiwiSDR is tuned to the viewport's centre). [keepChannelCentered]
- * centres the viewport on the channel either way. With [fixedSource] (the file source) rate and
- * frequency stay as they are and only the viewport moves, kept inside the received band.
+ * source with one ([dcSpike]; a KiwiSDR is tuned to the viewport's centre), but never so far that
+ * the band the demodulator takes leaves the middle [USABLE_BAND_PERCENT] % of the received band.
+ * [keepChannelCentered] centres the viewport on the channel either way. With [fixedSource] (the
+ * file source) rate and frequency stay as they are and only the viewport moves, kept inside the
+ * received band.
  */
 internal fun computeTuning(
     target: TuneTarget,
@@ -211,7 +221,10 @@ internal fun computeTuning(
     val sourceFrequency = if (isReceived(viewportFrequency, span, current.sourceFrequency)) {
         current.sourceFrequency
     } else {
-        val dcOffset = if (dcSpike) minOf(2L * width, (sampleRate - span) / 2) else 0L
+        // the demodulator takes its input rate around the channel, or the signal where that is wider
+        val demodulatorHalf = maxOf(mode.basebandSamplerate / 2L, channelFrequency - signal.first, signal.last - channelFrequency)
+        val edgeRoom = sampleRate * USABLE_BAND_PERCENT / 200 - demodulatorHalf - (viewportFrequency - channelFrequency)
+        val dcOffset = if (dcSpike) minOf(2L * width, (sampleRate - span) / 2, edgeRoom).coerceAtLeast(0L) else 0L
         (viewportFrequency + dcOffset).coerceIn(limits.minFrequency, limits.maxFrequency)
     }
     return TuningPlan(sampleRate, sourceFrequency, viewportFrequency, span, channelFrequency)

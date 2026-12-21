@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicLong
  * Copyright (C) 2025 Dennis Mantz
  * License: http://www.gnu.org/licenses/gpl.html GPL version 2 or higher
  */
-class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
+class RtltcpSource(val ipAddress: String, val port: Int) : ConverterOffsetSource {
 
     companion object {
         const val RTLSDR_TUNER_UNKNOWN = 0
@@ -277,8 +277,7 @@ class RtltcpSource(val ipAddress: String, val port: Int) : IQSourceInterface {
             field = value
         }
 
-    /** Virtually offsets the frequency according to an external up/down-converter. */
-    var frequencyOffset = 0
+    override var frequencyOffset: Long = 0L
         set(value) {
             field = value
             iqConverter.frequency = tunedFrequency + value

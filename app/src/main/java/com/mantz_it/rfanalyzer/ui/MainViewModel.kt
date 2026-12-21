@@ -125,6 +125,7 @@ import com.mantz_it.rfanalyzer.digiext.DigitalAction
 import com.mantz_it.rfanalyzer.digiext.DigitalExtensionStatus
 import com.mantz_it.rfanalyzer.digiext.DigitalStatus
 import com.mantz_it.rfanalyzer.digiext.decodes
+import com.mantz_it.rfanalyzer.digiext.unsupportedModeNotice
 import com.mantz_it.rfanalyzer.digiext.notice
 import com.mantz_it.rfanalyzer.digiext.formatTrialTimeLeft
 import com.mantz_it.rfanalyzer.digiext.DigitalFeatures
@@ -724,7 +725,7 @@ class MainViewModel @Inject constructor(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap()),
         area = locationRepository.location.map { it.areaName }.stateIn(viewModelScope, SharingStarted.Eagerly, null),
         onStart = { mode, target ->
-            if (!digitalBlocked()) tuner.tune(target) {
+            if (!digitalBlocked(mode)) tuner.tune(target) {
                 onStationStarted(mode, target)
                 // The Digital tab follows the demodulator only on a real mode change, so restarting the
                 // live mode while another one is shown wouldn't switch to it by itself.
@@ -898,6 +899,9 @@ class MainViewModel @Inject constructor(
 
     /** The activity is back (maybe from the Play Store, after installing or updating RFA Digital). */
     fun recheckDigitalExtension() { digitalExtensionStatus.recheck() }
+    /** The modes the installed RFA Digital demodulates - the mode lists offer the others with a
+     *  hint to update it (DigitalAvailability.kt). */
+    val supportedDigitalModes: StateFlow<Set<DigitalMode>> = digitalExtensionStatus.supportedModes
 
     fun onDigitalAction(action: DigitalAction) {
         action.playStorePackage()?.let { openUrl("https://play.google.com/store/apps/details?id=$it") }
@@ -927,13 +931,16 @@ class MainViewModel @Inject constructor(
         ))
     }
 
-    /** Before something digital is started: if it couldn't work, says why (with the way out) and
-     *  returns true. A mode that silently receives nothing must never be started. A used-up trial
-     *  doesn't block: each start decodes for the grace period, then says so (see init). */
-    private fun digitalBlocked(): Boolean {
+    /** Before something digital is started ([mode], if known): if it couldn't work, says why (with
+     *  the way out) and returns true. A mode that silently receives nothing must never be started.
+     *  A used-up trial doesn't block: each start decodes for the grace period, then says so (see init). */
+    private fun digitalBlocked(mode: DigitalMode? = null): Boolean {
         val availability = digitalExtensionStatus.recheck()
-        if (availability.decodes) return false
-        val notice = DigitalStatus(availability).notice() ?: return false
+        val notice = when {
+            !availability.decodes -> DigitalStatus(availability).notice() ?: return false
+            mode != null && mode !in digitalExtensionStatus.supportedModes.value -> unsupportedModeNotice(mode)
+            else -> return false
+        }
         sendActionToUi(UiAction.ShowDialog(
             title = notice.title,
             msg = notice.text,
@@ -1380,7 +1387,7 @@ class MainViewModel @Inject constructor(
         },
         onDigitalTabClicked = { _ -> digitalBlocked() },
         onWfmStereoAndRdsEnabledChanged = { enabled ->
-            if (!enabled || !digitalBlocked()) appStateRepository.demodulationWfmStereoAndRdsEnabled.set(enabled)
+            if (!enabled || !digitalBlocked(DigitalMode.RDS)) appStateRepository.demodulationWfmStereoAndRdsEnabled.set(enabled)
         },
         onDigitalAction = ::onDigitalAction,
         onWfmRdsPtyTableChanged = appStateRepository.demodulationWfmRdsPtyTable::set,

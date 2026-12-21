@@ -7,6 +7,7 @@ import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
 import com.mantz_it.rfanalyzer_ipc.digiext.DigitalExtensionApps
+import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +30,10 @@ import kotlinx.coroutines.launch
  *              mode that silently receives nothing. Stored data stays viewable in every state.
  *
  * Two parts: [DigitalAvailability] (can it run at all: the extension's package and protocol) and
- * [DigitalLink] (while a mode that needs the extension runs: is the connection alive). A broken
+ * [DigitalLink] (while a mode that needs the extension runs: is the connection alive). Besides,
+ * the modes the installed extension demodulates ([DigitalExtensionStatus.supportedModes]): an older
+ * RFA Digital may not know a mode this RF Analyzer offers - that mode asks for its update instead
+ * of starting ([DigitalStatus.unsupportedMode]). A broken
  * connection is never silent - see AnalyzerService's watchdog, which turns a lost or unresponsive
  * extension into [DigitalLink.INTERRUPTED] and, if reconnecting fails, [DigitalLink.FAILED].
  *
@@ -123,11 +127,35 @@ data class DigitalStatus(
     val link: DigitalLink = DigitalLink.IDLE,
     /** The digital trial's decoding time left, while it counts (null with the full version). */
     val trialSecondsLeft: Int? = null,
+    /** The selected mode's digital part, when the installed extension doesn't demodulate it:
+     *  nothing is bound (WFM plays mono) and [notice] asks for an update. */
+    val unsupportedMode: DigitalMode? = null,
 )
 
 /** Whether [mode] (with Stereo & RDS for WFM) needs the extension. */
 fun usesDigitalExtension(mode: DemodulationMode, wfmStereoAndRds: Boolean): Boolean =
     mode.isDigitalExtension || (mode == DemodulationMode.WFM && wfmStereoAndRds)
+
+/** The digital mode [mode] needs (with Stereo & RDS for WFM) if it is not among [supported] - the
+ *  installed extension's modes - else null. */
+internal fun unsupportedModeOf(mode: DemodulationMode, wfmStereoAndRds: Boolean, supported: Set<DigitalMode>): DigitalMode? =
+    mode.digitalMode(wfmStereoAndRds)?.takeIf { it !in supported }
+
+/**
+ * Whether the service binds the extension for [mode] (with Stereo & RDS for WFM). Only one that
+ * can work: missing, too old or too new, or signed with another key it would just never deliver
+ * ([availability], asked only when the mode needs the extension); and only for a mode it
+ * demodulates ([supported], asked after [availability], which reads it anew) - it couldn't
+ * unparcel another mode's parameters, the binding would break and reconnecting give up. The UI
+ * says why instead ([DigitalStatus.notice]); WFM plays mono.
+ */
+internal inline fun bindsExtension(
+    mode: DemodulationMode,
+    wfmStereoAndRds: Boolean,
+    availability: () -> DigitalAvailability,
+    supported: () -> Set<DigitalMode>,
+): Boolean = usesDigitalExtension(mode, wfmStereoAndRds) && availability().decodes
+        && unsupportedModeOf(mode, wfmStereoAndRds, supported()) == null
 
 /** The extension first: the package check, unless connecting found out more (an extension too old
  *  to name its protocol in its manifest, a refused binding), then the license - installing comes
@@ -169,7 +197,13 @@ class DigitalExtensionStatus(
     connectionState: StateFlow<ExtensionConnectionState>,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // before packageCheck: checkPackage() sets it
+    private val _supportedModes = MutableStateFlow(DigitalMode.entries.toSet())
     private val packageCheck = MutableStateFlow(checkPackage())
+
+    /** The modes the installed extension demodulates (DigitalExtensionConnection.supportedModes),
+     *  read with every package check. The mode lists offer the others with a hint to update it. */
+    val supportedModes: StateFlow<Set<DigitalMode>> = _supportedModes
 
     fun recheck(): DigitalAvailability {
         packageCheck.value = checkPackage()
@@ -178,6 +212,7 @@ class DigitalExtensionStatus(
 
     private fun checkPackage(): DigitalAvailability {
         DigitalFeatures.update(DigitalExtensionConnection.isDigitalExtensionPackageInstalled(context))
+        _supportedModes.value = DigitalExtensionConnection.supportedModes(context)
         return DigitalExtensionConnection.checkPackage(context)
     }
 
@@ -194,15 +229,28 @@ class DigitalExtensionStatus(
         appStateRepository.demodulationWfmStereoAndRdsEnabled.stateFlow,
     ) { running, mode, stereo -> running && usesDigitalExtension(mode, stereo) }
 
-    val status: StateFlow<DigitalStatus> = combine(availability, needed, connectionState, trialSecondsLeft) { availability, needed, connection, trialLeft ->
-        DigitalStatus(availability, if (availability.decodes) linkOf(needed, connection) else DigitalLink.IDLE, trialLeft)
+    private val unsupportedMode = combine(
+        appStateRepository.demodulationMode.stateFlow,
+        appStateRepository.demodulationWfmStereoAndRdsEnabled.stateFlow,
+        _supportedModes,
+        ::unsupportedModeOf,
+    )
+
+    val status: StateFlow<DigitalStatus> = combine(availability, needed, connectionState, trialSecondsLeft, unsupportedMode) { availability, needed, connection, trialLeft, unsupported ->
+        // an unsupported mode is never bound (AnalyzerService)
+        DigitalStatus(availability, if (availability.decodes && unsupported == null) linkOf(needed, connection) else DigitalLink.IDLE, trialLeft, unsupported)
     }.stateIn(scope, SharingStarted.Eagerly, DigitalStatus(availability.value))
 
     init {
         // What the user sees, once per change (not the trial's seconds, which count every second)
         scope.launch {
             status.map { it.copy(trialSecondsLeft = null) }.distinctUntilChanged().collect { s ->
-                Log.i(TAG, "status: ${s.availability}, ${s.link}" + (s.notice()?.let { " - notice: ${it.title}" } ?: ""))
+                Log.i(TAG, "status: ${s.availability}, ${s.link}" + (s.unsupportedMode?.let { ", $it not supported" } ?: "") + (s.notice()?.let { " - notice: ${it.title}" } ?: ""))
+            }
+        }
+        scope.launch {
+            _supportedModes.map { DigitalMode.entries - it }.distinctUntilChanged().collect { missing ->
+                if (missing.isNotEmpty()) Log.i(TAG, "RFA Digital ${DigitalExtensionConnection.digitalExtensionVersionName(context)} doesn't demodulate ${missing.joinToString()}")
             }
         }
     }
@@ -227,8 +275,16 @@ enum class DigitalAction(val label: String) {
  *  one thing to do about it. */
 data class DigitalNotice(val title: String, val text: String, val isError: Boolean, val action: DigitalAction?)
 
-/** Null when there is nothing to say: ready, and connected or not needed. */
-fun DigitalStatus.notice(): DigitalNotice? = when (availability) {
+/** What a mode the installed extension doesn't demodulate says - in place of starting it. */
+fun unsupportedModeNotice(mode: DigitalMode) = DigitalNotice(
+    "Update RFA Digital",
+    "The installed RFA Digital can't receive ${mode.names.name} yet. Update it from Google Play to receive this mode.",
+    isError = true, DigitalAction.UPDATE_EXTENSION,
+)
+
+/** Null when there is nothing to say: ready, and connected or not needed. A mode the extension
+ *  doesn't demodulate comes after the problems of the extension itself and before the license. */
+fun DigitalStatus.notice(): DigitalNotice? = if (unsupportedMode != null && availability.decodes) unsupportedModeNotice(unsupportedMode) else when (availability) {
     DigitalAvailability.NOT_IN_BUILD -> null
     DigitalAvailability.LOCKED -> DigitalNotice(
         "Digital modes trial used up",

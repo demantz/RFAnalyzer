@@ -63,7 +63,7 @@ received before stays viewable.
 |---|---|
 | **Digital modes trial used up** | **Unlock digital modes** shows the full version - or, if you have the Base Version, the upgrade - with its price; it unlocks digital modes for good. Until then each start decodes for 30 seconds. |
 | **RFA Digital is not installed** | **Install RFA Digital** opens its Play Store page. Come back to RF Analyzer afterwards: it notices the extension by itself. |
-| **Update RFA Digital** | The extension is too old for this RF Analyzer. **Update RFA Digital** opens its Play Store page. |
+| **Update RFA Digital** | The extension is too old for this RF Analyzer, or for the selected mode: a mode it can't receive yet says **Needs a newer RFA Digital** in the mode lists, with **Update** in place of selecting or starting it. **Update RFA Digital** opens its Play Store page. |
 | **Update RF Analyzer** | RF Analyzer is too old for the installed extension. **Update RF Analyzer** opens its Play Store page. |
 | **RFA Digital can't connect** | The two apps come from different sources (for example a self-built RF Analyzer). Install both from Google Play. |
 | **Connection to RFA Digital lost** | RF Analyzer reconnects by itself within a few seconds. Nothing is decoded until then. |

@@ -92,6 +92,11 @@ The mode being received says **Receiving on** and its frequency, and offers
 
 <p align="center"><img src="./assets/digital/mode_sheet_live.png" alt="The FT8 row while FT8 is received: Receiving on 14.074 MHz, with a Stop button" width="380px"></p>
 
+A mode the installed RFA Digital can't receive yet - one added to RF Analyzer
+after that version of the extension - says **Needs a newer RFA Digital** and
+offers **Update** (RFA Digital's page in Google Play) instead of Start. Its
+stored data can still be looked at.
+
 Good to know:
 
 - Set up your source first (Source tab). With a **recording** as the source,

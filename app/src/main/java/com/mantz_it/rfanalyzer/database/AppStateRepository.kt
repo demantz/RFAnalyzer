@@ -54,6 +54,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.EnumMap
+import java.util.concurrent.CopyOnWriteArrayList
 import javax.inject.Inject
 import javax.inject.Singleton
 import com.mantz_it.rfanalyzer.digiext.db.DigitalFilter
@@ -246,6 +247,22 @@ class AppStateRepository @Inject constructor(
     val filesourceFileFormat = Setting("filesourceFileFormat", FilesourceFileFormat.HACKRF, scope, dataStore)
     val filesourceTimestamp = MutableState(0L)
     val filesourceRepeatEnabled = Setting("filesourceRepeatEnabled", false, scope, dataStore)
+    // The Source tab's Frequency Offset of the source types that receive through a frequency
+    // converter (ConverterOffsetSource), after all of their settings: a change relabels the
+    // received band (moveReceivedBand).
+    private fun converterOffsetSetting(type: SourceType): Setting<Long>? = when (type) {
+        SourceType.HACKRF -> hackrfConverterOffset
+        SourceType.RTLSDR -> rtlsdrConverterOffset // the USB dongle and rtl_tcp
+        SourceType.AIRSPY -> airspyConverterOffset
+        SourceType.AIRSPYHF -> airspyHfConverterOffset
+        SourceType.HYDRASDR -> hydraSdrConverterOffset
+        SourceType.KIWISDR, SourceType.FILESOURCE -> null
+    }
+    private val converterOffsets: Map<SourceType, Setting<Long>> =
+        SourceType.entries.mapNotNull { type -> converterOffsetSetting(type)?.let { type to it } }.toMap()
+    fun converterOffsetOf(type: SourceType): Long = converterOffsets[type]?.value ?: 0L
+    /** The current source type's Frequency Offset; 0 for a source without one. */
+    val sourceConverterOffset = DerivedState(sourceType, *converterOffsets.values.toTypedArray()) { converterOffsetOf(sourceType.value) }
 
     // Display Tab
     val fftSize = Setting("fftSize", 16384, scope, dataStore)
@@ -557,6 +574,26 @@ class AppStateRepository @Inject constructor(
     }
 
 
+    /**
+     * A source type's Frequency Offset changed by [delta]: the device stays tuned where it is (see
+     * ConverterOffsetSource), so its stored frequency moves by the change - and for the current
+     * source also its range, the viewport and the channel: the spectrum stays where it is on the
+     * screen and the channel on the same signal, only their frequencies change. AnalyzerService
+     * applies the new frequency and offset to a running source.
+     */
+    private fun moveReceivedBand(type: SourceType, delta: Long) {
+        sourceFrequencies.getValue(type).let { it.set(it.value + delta) }
+        if (type != sourceType.value) {
+            val (frequency, sampleRate) = viewportsBySource.getValue(type)
+            if (sampleRate.value > 0) frequency.set(frequency.value + delta) // 0: not used with that source yet
+            return
+        }
+        sourceMinimumFrequency.set(sourceMinimumFrequency.value + delta)
+        sourceMaximumFrequency.set(sourceMaximumFrequency.value + delta)
+        viewportFrequency.set(viewportFrequency.value + delta)
+        channelFrequency.set(channelFrequency.value + delta)
+    }
+
     // Service Events
     private val _analyzerEvents = MutableSharedFlow<AnalyzerEvent?>()
     val analyzerEvents: SharedFlow<AnalyzerEvent?> = _analyzerEvents
@@ -585,13 +622,16 @@ class AppStateRepository @Inject constructor(
         scope.launch {
             // A source type's frequency range and sample rates until its device is open and reports its
             // own (AnalyzerService.startScheduler) - applied on every change of the type (Source tab, a
-            // plugged-in SDR, a played recording), so the range is never the previous source's.
+            // plugged-in SDR, a played recording), so the range is never the previous source's. The
+            // range includes the type's Frequency Offset, like the open source's.
             sourceType.awaitInitialized()
+            converterOffsets.values.forEach { it.awaitInitialized() }
             sourceType.stateFlow.collect { type ->
                 sourceSupportedSampleRates.set(type.defaultSupportedSampleRates)
                 staticFrequencyRange(type)?.let { (min, max) ->
-                    sourceMinimumFrequency.set(min)
-                    sourceMaximumFrequency.set(max)
+                    val offset = converterOffsetOf(type)
+                    sourceMinimumFrequency.set(min + offset)
+                    sourceMaximumFrequency.set(max + offset)
                 }
             }
         }
@@ -618,6 +658,19 @@ class AppStateRepository @Inject constructor(
             viewportsBySource.values.forEach { (frequency, sampleRate) -> frequency.awaitInitialized(); sampleRate.awaitInitialized() }
             sourceFrequencies.values.forEach { it.awaitInitialized() }
             sourceSampleRates.values.forEach { it.awaitInitialized() }
+            channelFrequency.awaitInitialized()
+            converterOffsets.values.forEach { it.awaitInitialized() }
+            // A changed Frequency Offset only relabels: the device stays tuned where it is, so the
+            // received band's frequencies move by the change (only after loading: the loaded value
+            // is no change).
+            converterOffsets.forEach { (type, offset) ->
+                var previous = offset.value
+                offset.addOnChangedListener { newOffset ->
+                    val delta = newOffset - previous
+                    previous = newOffset
+                    if (delta != 0L) moveReceivedBand(type, delta)
+                }
+            }
             var currentSourceType = sourceType.value
             sourceType.addOnChangedListener { newSourceType ->
                 if (newSourceType == currentSourceType) return@addOnChangedListener
@@ -837,7 +890,9 @@ class AppStateRepository @Inject constructor(
     }
 
     open class MutableState<T>(initialValue: T): State<T>(initialValue) {
-        protected val listeners = mutableListOf<(T) -> Unit>()
+        // Copy-on-write: the repository's start-up coroutines (Dispatchers.IO) attach listeners while
+        // the main thread may already set a value and walk them; each walk sees a snapshot.
+        protected val listeners = CopyOnWriteArrayList<(T) -> Unit>()
         fun addOnChangedListener(listener: (T) -> Unit) { listeners.add(listener) }
         fun removeOnChangedListener(listener: (T) -> Unit) { listeners.remove(listener) }
 
@@ -947,7 +1002,7 @@ class AppStateRepository @Inject constructor(
                     .firstOrNull()
 
                 if (saved != null) flow.value = saved
-                listeners.toList().forEach { it(value) } // Iterate over a copy to avoid ConcurrentModificationException
+                listeners.forEach { it(value) }
 
                 initializationFinished.complete(Unit) // mark setting as loaded completely and safe to access
 

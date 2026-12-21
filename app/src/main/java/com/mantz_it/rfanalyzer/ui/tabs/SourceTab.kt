@@ -539,8 +539,9 @@ fun SourceTabComposable(
                     unit = "Hz",
                     currentFrequency = frequency,
                     onFrequencyChanged = sourceTabActions.onFrequencyChanged,
-                    minFrequency = AirspySource.MIN_FREQUENCY,
-                    maxFrequency = AirspySource.MAX_FREQUENCY,
+                    // the source's range, with its Frequency Offset (AppStateRepository)
+                    minFrequency = minimumFrequency,
+                    maxFrequency = maximumFrequency,
                     helpSubPath = "sdr-source.html#tune-frequency"
                 )
                 GainBox(
@@ -611,8 +612,9 @@ fun SourceTabComposable(
                     unit = "Hz",
                     currentFrequency = frequency,
                     onFrequencyChanged = sourceTabActions.onFrequencyChanged,
-                    minFrequency = AirspyHfSource.MIN_FREQUENCY,
-                    maxFrequency = AirspyHfSource.MAX_FREQUENCY,
+                    // the source's range, with its Frequency Offset (AppStateRepository)
+                    minFrequency = minimumFrequency,
+                    maxFrequency = maximumFrequency,
                     helpSubPath = "sdr-source.html#tune-frequency"
                 )
                 Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
@@ -695,8 +697,9 @@ fun SourceTabComposable(
                     unit = "Hz",
                     currentFrequency = frequency,
                     onFrequencyChanged = sourceTabActions.onFrequencyChanged,
-                    minFrequency = hydraSdrDeviceInfo?.minFrequency ?: HydraSdrDeviceInfo.DEFAULT_MIN_FREQUENCY,
-                    maxFrequency = hydraSdrDeviceInfo?.maxFrequency ?: HydraSdrDeviceInfo.DEFAULT_MAX_FREQUENCY,
+                    // the source's range, with its Frequency Offset (AppStateRepository)
+                    minFrequency = minimumFrequency,
+                    maxFrequency = maximumFrequency,
                     helpSubPath = "sdr-source.html#tune-frequency"
                 )
                 // Sliders for the gains deviceInfo.gains reports (the classic LNA/Mixer/VGA +

@@ -20,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.mantz_it.rfanalyzer.dsp.CwDemodulator
 import com.mantz_it.rfanalyzer.source.ClockCorrection
+import com.mantz_it.rfanalyzer.source.ConverterOffsetSource
 import com.mantz_it.rfanalyzer.source.FileIQSource
 import com.mantz_it.rfanalyzer.source.HackrfSource
 import com.mantz_it.rfanalyzer.source.IQSourceInterface
@@ -52,7 +53,7 @@ import com.mantz_it.rfanalyzer.BuildConfig
 import com.mantz_it.rfanalyzer.database.AppStateRepository
 import com.mantz_it.rfanalyzer.digiext.DigitalExtensionConnection
 import com.mantz_it.rfanalyzer.digiext.ExtensionConnectionState
-import com.mantz_it.rfanalyzer.digiext.decodes
+import com.mantz_it.rfanalyzer.digiext.bindsExtension
 import com.mantz_it.rfanalyzer.digiext.DigitalExtensionStatus
 import com.mantz_it.rfanalyzer.digiext.DigitalFeatures
 import com.mantz_it.rfanalyzer.digiext.usesDigitalExtension
@@ -785,6 +786,7 @@ class AnalyzerService : Service() {
             initialFftSize = appStateRepository.fftSize.value,
             initialSampleRate = appStateRepository.sourceSampleRate.value,
             initialFrequency = appStateRepository.sourceFrequency.value,
+            initialConverterOffset = appStateRepository.sourceConverterOffset.value,
             initialFftFramesPerSecond = appStateRepository.waterfallFps.value.toFloat(),
             initialChannelFrequencyRange = squelchChannelRange(),
             initialFftPaddingRatio = appStateRepository.fftPaddingRatio.value,
@@ -1035,7 +1037,9 @@ class AnalyzerService : Service() {
         val asr = appStateRepository
         val mode = asr.demodulationMode.value
         val sb = StringBuilder("START: ").append(src.name).append(" (").append(asr.sourceType.value.displayName).append(')')
-            .append(", ").append(src.frequency).append(" Hz, ").append(src.sampleRate).append(" Sps")
+            .append(", ").append(src.frequency).append(" Hz")
+        (src as? ConverterOffsetSource)?.frequencyOffset?.takeIf { it != 0L }?.let { sb.append(" (frequency offset ").append(it).append(" Hz)") }
+        sb.append(", ").append(src.sampleRate).append(" Sps")
         if (askedSampleRate != src.sampleRate) sb.append(" (asked ").append(askedSampleRate).append(')')
         sb.append(", FFT ").append(asr.fftSize.value).append(if (asr.manualFftSizeEnabled.value) " (manual)" else " (auto)")
             .append(" at ").append(asr.waterfallFps.value).append(" fps")
@@ -1201,11 +1205,9 @@ class AnalyzerService : Service() {
 
         val demodulationMode = appStateRepository.demodulationMode.value
 
-        // Only an extension that can work is bound: one that is missing, too old or too new, or
-        // signed with another key would just never deliver - the UI says why instead
-        // (DigitalAvailability). WFM then plays mono without it.
-        val extensionUsable = usesDigitalExtension(demodulationMode, appStateRepository.demodulationWfmStereoAndRdsEnabled.value)
-                && digitalExtensionStatus.recheck().decodes
+        // Only an extension that can work and demodulates the mode is bound (DigitalAvailability).
+        val extensionUsable = bindsExtension(demodulationMode, appStateRepository.demodulationWfmStereoAndRdsEnabled.value,
+            availability = digitalExtensionStatus::recheck, supported = { digitalExtensionStatus.supportedModes.value })
         if (extensionUsable) {
             startAndConfigureDigitalExtensionConnection()
         } else {
@@ -1249,13 +1251,11 @@ class AnalyzerService : Service() {
             SourceType.HACKRF -> {
                 // Create HackrfSource
                 val hackrfSource = HackrfSource()
-                hackrfSource.frequency = appStateRepository.sourceFrequency.value
                 hackrfSource.sampleRate = appStateRepository.sourceSampleRate.value.toInt()
                 hackrfSource.vgaGain = appStateRepository.hackrfVgaGainSteps[appStateRepository.hackrfVgaGainIndex.value]
                 hackrfSource.lnaGain = appStateRepository.hackrfLnaGainSteps[appStateRepository.hackrfLnaGainIndex.value]
                 hackrfSource.ampEnabled = appStateRepository.hackrfAmplifierEnabled.value
                 hackrfSource.antennaPowerEnabled = appStateRepository.hackrfAntennaPowerEnabled.value
-                hackrfSource.frequencyOffset = appStateRepository.hackrfConverterOffset.value.toInt()
                 source = hackrfSource
             }
             SourceType.RTLSDR -> {
@@ -1265,11 +1265,9 @@ class AnalyzerService : Service() {
                         appStateRepository.rtlsdrExternalServerIP.value,
                         appStateRepository.rtlsdrExternalServerPort.value
                     )
-                    rtltcpSource.frequency = appStateRepository.sourceFrequency.value
                     rtltcpSource.sampleRate = appStateRepository.sourceSampleRate.value.toInt()
 
                     rtltcpSource.frequencyCorrection = appStateRepository.rtlsdrFrequencyCorrection.value
-                    rtltcpSource.frequencyOffset = appStateRepository.rtlsdrConverterOffset.value.toInt()
                     rtltcpSource.isAutomaticGainControl = appStateRepository.rtlsdrAgcEnabled.value
                     rtltcpSource.setDirectSamplingMode(appStateRepository.rtlsdrDirectSamplingMode.value.intValue)
 
@@ -1285,11 +1283,9 @@ class AnalyzerService : Service() {
                 } else {
                     // Create RtlsdrSource (native, USB-connected RTL-SDR dongle)
                     val rtlsdrSource = RtlsdrSource()
-                    rtlsdrSource.frequency = appStateRepository.sourceFrequency.value
                     rtlsdrSource.sampleRate = appStateRepository.sourceSampleRate.value.toInt()
 
                     rtlsdrSource.frequencyCorrection = appStateRepository.rtlsdrFrequencyCorrection.value
-                    rtlsdrSource.frequencyOffset = appStateRepository.rtlsdrConverterOffset.value.toInt()
                     rtlsdrSource.isAutomaticGainControl = appStateRepository.rtlsdrAgcEnabled.value
                     rtlsdrSource.setDirectSamplingMode(appStateRepository.rtlsdrDirectSamplingMode.value.intValue)
                     rtlsdrSource.biasTeeEnabled = appStateRepository.rtlsdrEnableBiasT.value
@@ -1307,7 +1303,6 @@ class AnalyzerService : Service() {
             }
             SourceType.AIRSPY -> {
                 val airspySource = AirspySource()
-                airspySource.frequency = appStateRepository.sourceFrequency.value
                 airspySource.sampleRate = appStateRepository.sourceSampleRate.value.toInt()
                 airspySource.lnaGain = appStateRepository.airspyLnaGain.value
                 airspySource.vgaGain = appStateRepository.airspyVgaGain.value
@@ -1317,23 +1312,19 @@ class AnalyzerService : Service() {
                 airspySource.gainPreset = appStateRepository.airspyGainPreset.value
                 airspySource.advancedGainEnabled = appStateRepository.airspyAdvancedGainEnabled.value
                 airspySource.rfBias = appStateRepository.airspyRfBiasEnabled.value
-                airspySource.frequencyOffset = appStateRepository.airspyConverterOffset.value.toInt()
                 source = airspySource
             }
             SourceType.AIRSPYHF -> {
                 val airspyHfSource = AirspyHfSource()
-                airspyHfSource.frequency = appStateRepository.sourceFrequency.value
                 airspyHfSource.sampleRate = appStateRepository.sourceSampleRate.value.toInt()
                 airspyHfSource.agcEnabled = appStateRepository.airspyHfAgcEnabled.value
                 airspyHfSource.agcThreshold = appStateRepository.airspyHfAgcThreshold.value
                 airspyHfSource.attenuation = appStateRepository.airspyHfAttenuation.value
                 airspyHfSource.lnaEnabled = appStateRepository.airspyHfLnaEnabled.value
-                airspyHfSource.frequencyOffset = appStateRepository.airspyHfConverterOffset.value.toInt()
                 source = airspyHfSource
             }
             SourceType.HYDRASDR -> {
                 val hydraSdrSource = HydraSdrSource()
-                hydraSdrSource.frequency = appStateRepository.sourceFrequency.value
                 hydraSdrSource.sampleRate = appStateRepository.sourceSampleRate.value.toInt()
                 hydraSdrSource.setGain(HydraSdrGainType.LNA, appStateRepository.hydraSdrLnaGain.value)
                 hydraSdrSource.setGain(HydraSdrGainType.VGA, appStateRepository.hydraSdrVgaGain.value)
@@ -1344,7 +1335,6 @@ class AnalyzerService : Service() {
                 hydraSdrSource.advancedGainEnabled = appStateRepository.hydraSdrAdvancedGainEnabled.value
                 hydraSdrSource.rfBias = appStateRepository.hydraSdrRfBiasEnabled.value
                 hydraSdrSource.rfPortIndex = appStateRepository.hydraSdrRfPortIndex.value
-                hydraSdrSource.frequencyOffset = appStateRepository.hydraSdrConverterOffset.value.toInt()
                 source = hydraSdrSource
             }
             SourceType.KIWISDR -> {
@@ -1354,12 +1344,24 @@ class AnalyzerService : Service() {
                     appStateRepository.kiwiSdrPassword.value,
                     useTls = appStateRepository.kiwiSdrUseTls.value
                 )
-                kiwiSdrSource.frequency = appStateRepository.sourceFrequency.value
                 kiwiSdrSource.sampleRate = appStateRepository.sourceSampleRate.value.toInt()
                 source = kiwiSdrSource
             }
         }
+        // a file has its own frequency (FileIQSource.init)
+        source?.takeIf { it !is FileIQSource }?.let { applyFrequency(it) }
         return true
+    }
+
+    /**
+     * Gives [source] the stored frequency and, before it, the source type's Frequency Offset: the
+     * stored frequency is the one in front of the converter, and the source tunes the device to it
+     * minus the offset (ConverterOffsetSource). Both from the app state as it is now, so a frequency
+     * and an offset that changed together (AppStateRepository.moveReceivedBand) always go together.
+     */
+    private fun applyFrequency(source: IQSourceInterface) {
+        (source as? ConverterOffsetSource)?.frequencyOffset = appStateRepository.sourceConverterOffset.value
+        source.frequency = appStateRepository.sourceFrequency.value
     }
 
     /**
@@ -1630,6 +1632,7 @@ class AnalyzerService : Service() {
             }
         }
         watch("sample rate", asr.sourceSampleRate)
+        watch("frequency offset (Hz)", asr.sourceConverterOffset)
         watch("HackRF VGA gain (dB)", asr.hackrfVgaGainIndex) { asr.hackrfVgaGainSteps.getOrNull(it) }
         watch("HackRF LNA gain (dB)", asr.hackrfLnaGainIndex) { asr.hackrfLnaGainSteps.getOrNull(it) }
         watch("HackRF amp", asr.hackrfAmplifierEnabled)
@@ -1677,8 +1680,14 @@ class AnalyzerService : Service() {
 
         // source tab
         s.collectAppState(asr.sourceFrequency) {
-            source?.frequency = it
-            fftProcessor?.frequency = it
+            source?.let { source -> applyFrequency(source) }
+            fftProcessor?.tune(it, asr.sourceConverterOffset.value)
+        }
+        // Only relabels: the device stays tuned (ConverterOffsetSource). The stored frequency moved
+        // with the offset (AppStateRepository.moveReceivedBand) and reaches the source above.
+        s.collectAppState(asr.sourceConverterOffset) {
+            (source as? ConverterOffsetSource)?.frequencyOffset = it
+            fftProcessor?.tune(asr.sourceFrequency.value, it)
         }
         s.collectAppState(asr.sourceSampleRate) {
             if (source != null) OverloadMonitor.restartGrace() // the source and the chain behind it restart
@@ -1696,7 +1705,6 @@ class AnalyzerService : Service() {
         s.collectAppState(asr.hackrfLnaGainIndex) { (source as? HackrfSource)?.lnaGain = asr.hackrfLnaGainSteps[it] }
         s.collectAppState(asr.hackrfAmplifierEnabled) { (source as? HackrfSource)?.ampEnabled = it }
         s.collectAppState(asr.hackrfAntennaPowerEnabled) { (source as? HackrfSource)?.antennaPowerEnabled = it }
-        s.collectAppState(asr.hackrfConverterOffset) { (source as? HackrfSource)?.frequencyOffset = it.toInt() }
         s.collectAppState(asr.rtlsdrGainIndex) {
             (source as? RtlsdrSource)?.gain = asr.rtlsdrGainSteps.value[it]
             (source as? RtltcpSource)?.gain = asr.rtlsdrGainSteps.value[it]
@@ -1723,10 +1731,6 @@ class AnalyzerService : Service() {
                 }
             }
         }
-        s.collectAppState(asr.rtlsdrConverterOffset) {
-            (source as? RtlsdrSource)?.frequencyOffset = it.toInt()
-            (source as? RtltcpSource)?.frequencyOffset = it.toInt()
-        }
         s.collectAppState(asr.rtlsdrFrequencyCorrection) {
             (source as? RtlsdrSource)?.frequencyCorrection = it
             (source as? RtltcpSource)?.frequencyCorrection = it
@@ -1744,12 +1748,10 @@ class AnalyzerService : Service() {
         s.collectAppState(asr.airspyLinearityGain) { (source as? AirspySource)?.linearityGain = it }
         s.collectAppState(asr.airspySensitivityGain) { (source as? AirspySource)?.sensitivityGain = it }
         s.collectAppState(asr.airspyRfBiasEnabled) { (source as? AirspySource)?.rfBias = it }
-        s.collectAppState(asr.airspyConverterOffset) { (source as? AirspySource)?.frequencyOffset = it.toInt() }
         s.collectAppState(asr.airspyHfAgcEnabled) { (source as? AirspyHfSource)?.agcEnabled = it }
         s.collectAppState(asr.airspyHfAgcThreshold) { (source as? AirspyHfSource)?.agcThreshold = it }
         s.collectAppState(asr.airspyHfAttenuation) { (source as? AirspyHfSource)?.attenuation = it }
         s.collectAppState(asr.airspyHfLnaEnabled) { (source as? AirspyHfSource)?.lnaEnabled = it }
-        s.collectAppState(asr.airspyHfConverterOffset) { (source as? AirspyHfSource)?.frequencyOffset = it.toInt() }
         s.collectAppState(asr.hydraSdrAdvancedGainEnabled) { (source as? HydraSdrSource)?.advancedGainEnabled = it }
         s.collectAppState(asr.hydraSdrGainPreset) { (source as? HydraSdrSource)?.presetGainType = it }
         s.collectAppState(asr.hydraSdrVgaGain) { (source as? HydraSdrSource)?.setGain(HydraSdrGainType.VGA, it) }
@@ -1759,7 +1761,6 @@ class AnalyzerService : Service() {
         s.collectAppState(asr.hydraSdrSensitivityGain) { (source as? HydraSdrSource)?.setGain(HydraSdrGainType.SENSITIVITY, it) }
         s.collectAppState(asr.hydraSdrRfBiasEnabled) { (source as? HydraSdrSource)?.rfBias = it }
         s.collectAppState(asr.hydraSdrRfPortIndex) { (source as? HydraSdrSource)?.rfPortIndex = it }
-        s.collectAppState(asr.hydraSdrConverterOffset) { (source as? HydraSdrSource)?.frequencyOffset = it.toInt() }
         s.collectAppState(asr.filesourceFileFormat) { (source as? FileIQSource)?.fileFormat = it }
         s.collectAppState(asr.filesourceRepeatEnabled) { (source as? FileIQSource)?.isRepeat = it }
 
@@ -1778,6 +1779,7 @@ class AnalyzerService : Service() {
         s.collectAppState(asr.demodulationWfmStereoAndRdsEnabled) { applyDemodulationSettings() }
         // RFA Digital installed, updated or removed (the activity rechecks when it comes back).
         s.launch { digitalExtensionStatus.availability.collect { applyDemodulationSettings() } }
+        s.launch { digitalExtensionStatus.supportedModes.collect { applyDemodulationSettings() } }
         s.launch { digitalExtensionStatus.status.collect { refreshNotification() } }
         // Stepped settings (not dragged): resending the whole DigitalDemodulationConfiguration on
         // every change is cheap - unlike channelWidth, a continuous slider (debounced below).

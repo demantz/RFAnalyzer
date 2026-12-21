@@ -186,11 +186,9 @@ class RtlsdrSource : UsbSdrSource<RtlSdrDevice>(UsbSdrType.RTLSDR, TAG, Unsigned
             else -> "RTL-SDR ${TUNER_NAME.getOrElse(tunerType) { "unknown ($it)" }}"
         }
 
-    override val maxFrequency: Long
-        get() = MAX_FREQUENCY + frequencyOffset
+    override val deviceMaxFrequency: Long get() = MAX_FREQUENCY
 
-    override val minFrequency: Long
-        get() = MIN_FREQUENCY + frequencyOffset
+    override val deviceMinFrequency: Long get() = MIN_FREQUENCY
 
     override val supportedSampleRates: IntArray
         get() = OPTIMAL_SAMPLE_RATES

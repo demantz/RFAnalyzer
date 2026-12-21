@@ -35,6 +35,7 @@
 // gets its own explicit logging channel.
 #include <android/log.h>
 #define RTLSDR_ANDROID_LOG(...) __android_log_print(ANDROID_LOG_WARN, "librtlsdr", __VA_ARGS__)
+#include <time.h>
 // dmantz: RF Analyzer helper end ------
 
 /*
@@ -127,6 +128,9 @@ struct rtlsdr_dev {
 	int dev_lost;
 	int driver_active;
 	unsigned int xfer_errors;
+	// dmantz: RF Analyzer helper start ------
+	int xfer_in_flight; /* transfers libusb holds, see _rtlsdr_submit_transfer() */
+	// dmantz: RF Analyzer helper end ------
 	char manufact[256];
 	char product[256];
 };
@@ -1859,15 +1863,41 @@ int rtlsdr_read_sync(rtlsdr_dev_t *dev, void *buf, int len, int *n_read)
 	return libusb_bulk_transfer(dev->devh, 0x81, buf, len, n_read, BULK_TIMEOUT);
 }
 
+// dmantz: RF Analyzer helper start ------
+// A transfer is in flight - on libusb's list of transfers it still owns - from a successful
+// libusb_submit_transfer() until its callback runs. rtlsdr_read_async() frees the transfers
+// only once that count is back to 0 (_rtlsdr_drain_async()): freeing one libusb still holds
+// destroys its mutex, and libusb_close() locks the mutex of every transfer on that list
+// (abort). Atomic: a thread waiting in a synchronous control transfer (tuning, gain) may run
+// the callbacks, too.
+static int _rtlsdr_submit_transfer(rtlsdr_dev_t *dev, struct libusb_transfer *xfer)
+{
+	int r;
+
+	__atomic_add_fetch(&dev->xfer_in_flight, 1, __ATOMIC_SEQ_CST);
+	r = libusb_submit_transfer(xfer);
+	if (r < 0)
+		__atomic_sub_fetch(&dev->xfer_in_flight, 1, __ATOMIC_SEQ_CST);
+	return r;
+}
+// dmantz: RF Analyzer helper end ------
+
 static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *xfer)
 {
 	rtlsdr_dev_t *dev = (rtlsdr_dev_t *)xfer->user_data;
+
+	// dmantz: RF Analyzer helper start ------
+	// libusb has given this transfer back (see _rtlsdr_submit_transfer())
+	__atomic_sub_fetch(&dev->xfer_in_flight, 1, __ATOMIC_SEQ_CST);
+	// dmantz: RF Analyzer helper end ------
 
 	if (LIBUSB_TRANSFER_COMPLETED == xfer->status) {
 		if (dev->cb)
 			dev->cb(xfer->buffer, xfer->actual_length, dev->cb_ctx);
 
-		libusb_submit_transfer(xfer); /* resubmit transfer */
+		// dmantz: RF Analyzer helper start ------
+		_rtlsdr_submit_transfer(dev, xfer); /* resubmit transfer */
+		// dmantz: RF Analyzer helper end ------
 		dev->xfer_errors = 0;
 	} else if (LIBUSB_TRANSFER_CANCELLED != xfer->status) {
 #ifndef _WIN32
@@ -1897,7 +1927,7 @@ static void LIBUSB_CALL _libusb_callback(struct libusb_transfer *xfer)
 			// self-heals like any of the other buf_num-1 still-active transfers.
 			RTLSDR_ANDROID_LOG("_libusb_callback: transient transfer status=%d, resubmitting (xfer_errors=%u/%u)",
 					    xfer->status, dev->xfer_errors, dev->xfer_buf_num);
-			libusb_submit_transfer(xfer);
+			_rtlsdr_submit_transfer(dev, xfer);
 			// dmantz: RF Analyzer helper end ------
 		}
 #endif
@@ -2027,6 +2057,43 @@ static int _rtlsdr_free_async_buffers(rtlsdr_dev_t *dev)
 	return 0;
 }
 
+// dmantz: RF Analyzer helper start ------
+// Upstream frees the transfers as soon as rtlsdr_read_async() leaves its loop - after a lost
+// device right after a single zero-timeout event pass, when cancelled transfers are often still
+// in flight. Cancels whatever is still in flight (again each round: a callback may have
+// resubmitted a transfer) and handles events until libusb has given every transfer back, for
+// at most 1 s. Returns the number still in flight.
+static int _rtlsdr_drain_async(rtlsdr_dev_t *dev)
+{
+	struct timeval tv = { 0, 100000 };
+	struct timespec now, deadline;
+	unsigned int i;
+	int r;
+
+	clock_gettime(CLOCK_MONOTONIC, &deadline);
+	deadline.tv_sec += 1;
+
+	while (__atomic_load_n(&dev->xfer_in_flight, __ATOMIC_SEQ_CST) > 0) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec > deadline.tv_sec ||
+		    (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
+			break;
+
+		/* LIBUSB_ERROR_NOT_FOUND for a transfer that is back or already being cancelled */
+		for (i = 0; dev->xfer && i < dev->xfer_buf_num; ++i) {
+			if (dev->xfer[i])
+				libusb_cancel_transfer(dev->xfer[i]);
+		}
+
+		r = libusb_handle_events_timeout_completed(dev->ctx, &tv, NULL);
+		if (r < 0 && r != LIBUSB_ERROR_INTERRUPTED)
+			break;
+	}
+
+	return __atomic_load_n(&dev->xfer_in_flight, __ATOMIC_SEQ_CST);
+}
+// dmantz: RF Analyzer helper end ------
+
 int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 			  uint32_t buf_num, uint32_t buf_len)
 {
@@ -2070,7 +2137,9 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 					  (void *)dev,
 					  BULK_TIMEOUT);
 
-		r = libusb_submit_transfer(dev->xfer[i]);
+		// dmantz: RF Analyzer helper start ------
+		r = _rtlsdr_submit_transfer(dev, dev->xfer[i]);
+		// dmantz: RF Analyzer helper end ------
 		if (r < 0) {
 			fprintf(stderr, "Failed to submit transfer %i\n"
 					"Please increase your allowed " 
@@ -2137,7 +2206,25 @@ int rtlsdr_read_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx,
 		}
 	}
 
-	_rtlsdr_free_async_buffers(dev);
+	// dmantz: RF Analyzer helper start ------
+	// Free the transfers only once libusb holds none of them (see _rtlsdr_submit_transfer()).
+	// One that doesn't come back is leaked rather than freed, and the device counts as lost:
+	// the stream ends with an error, and rtlsdr_close() skips the baseband shutdown (its
+	// libusb_close() takes the leaked transfers off libusb's list).
+	{
+		int in_flight = _rtlsdr_drain_async(dev);
+
+		if (in_flight == 0) {
+			_rtlsdr_free_async_buffers(dev);
+		} else {
+			RTLSDR_ANDROID_LOG("rtlsdr_read_async: %d transfers not given back by libusb, leaking them",
+					    in_flight);
+			dev->xfer = NULL;
+			dev->xfer_buf = NULL;
+			dev->dev_lost = 1;
+		}
+	}
+	// dmantz: RF Analyzer helper end ------
 
 	dev->async_status = next_status;
 

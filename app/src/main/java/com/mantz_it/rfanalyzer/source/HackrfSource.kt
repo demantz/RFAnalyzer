@@ -114,11 +114,9 @@ class HackrfSource : UsbSdrSource<HackrfDevice>(UsbSdrType.HACKRF, TAG, Signed8B
     override val name: String
         get() = boardName ?: "HackRF"
 
-    override val maxFrequency: Long
-        get() = MAX_FREQUENCY + frequencyOffset
+    override val deviceMaxFrequency: Long get() = MAX_FREQUENCY
 
-    override val minFrequency: Long
-        get() = MIN_FREQUENCY + frequencyOffset
+    override val deviceMinFrequency: Long get() = MIN_FREQUENCY
 
     override val supportedSampleRates: IntArray
         get() = OPTIMAL_SAMPLE_RATES

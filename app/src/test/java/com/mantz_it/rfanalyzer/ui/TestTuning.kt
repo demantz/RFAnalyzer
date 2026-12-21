@@ -3,6 +3,7 @@ package com.mantz_it.rfanalyzer.ui
 import com.mantz_it.rfanalyzer.digiext.FM_BAND_TARGET
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
 import com.mantz_it.rfanalyzer.ui.tabs.SourceType
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -16,8 +17,9 @@ import org.junit.Test
  * Description: Tests for [computeTuning], [capabilityError] and [channelFor]: a station inside the
  *              viewport moves only the channel, one outside it moves the viewport with the mode's
  *              span, the sample rate is raised where a mode needs it but never lowered, the
- *              viewport stays inside what the source receives, a recording must cover the channel,
- *              and a KiwiSDR is tuned to the viewport's centre.
+ *              viewport stays inside what the source receives, the demodulator's band clear of its
+ *              edges, a recording must cover the channel, and a KiwiSDR is tuned to the viewport's
+ *              centre.
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -107,7 +109,7 @@ class TestTuning {
 
     @Test
     fun retunesWithViewportReceivedAndChannelOffDc() {
-        val t = tune(adsb, rtlsdr, view(1_000_000, 100_000_000))
+        val t = tune(adsb, hackrf, view(8_000_000, 100_000_000))
         assertEquals(1_090_000_000L, t.channelFrequency)
         assertTrue(t.sourceFrequency != t.channelFrequency)
         assertViewportReceived(t)
@@ -115,6 +117,26 @@ class TestTuning {
         val aprsTuning = tune(aprs, rtlsdr, view(2_000_000, 100_000_000))
         assertEquals(144_800_000L + 2 * 12_500, aprsTuning.sourceFrequency)
         assertViewportReceived(aprsTuning)
+    }
+
+    /** ADS-B's demodulator takes 2 MHz (its 2 Msps): kept in the middle 80 % of the received band, so
+     *  off the DC spike only as far as that leaves room for - flush against the band's edge (the old
+     *  2.5-6 Msps tuning) it decoded next to nothing. */
+    @Test
+    fun theDemodulatorsBandStaysClearOfTheReceivedBandsEdges() {
+        fun lo(rate: Long) = tune(adsb, hackrf, view(rate, 100_000_000)).sourceFrequency
+        assertEquals(1_090_000_000L, tune(adsb, rtlsdr, view(1_000_000, 100_000_000)).sourceFrequency) // 2.4 Msps: no room
+        assertEquals(1_090_000_000L, lo(2_500_000))
+        assertEquals(1_090_600_000L, lo(4_000_000))
+        assertEquals(1_091_000_000L, lo(5_000_000))
+        assertEquals(1_092_000_000L, lo(8_000_000)) // 2x the width, as before
+        for (rate in listOf(2_500_000L, 4_000_000L, 5_000_000L, 6_000_000L, 8_000_000L, 10_000_000L)) {
+            val t = tune(adsb, hackrf, view(rate, 100_000_000))
+            assertTrue("$rate", abs(t.sourceFrequency - adsb.frequency) + 1_000_000 <= rate * 4 / 10)
+            assertViewportReceived(t)
+        }
+        // a narrow channel keeps its offset: APRS at 2.4 Msps, 2x 12.5 kHz above
+        assertEquals(144_825_000L, tune(aprs, rtlsdr, view(2_400_000, 100_000_000)).sourceFrequency)
     }
 
     @Test

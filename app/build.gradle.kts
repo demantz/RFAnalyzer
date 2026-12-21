@@ -18,8 +18,8 @@ android {
         applicationId = "com.mantz_it.rfanalyzer"
         minSdk = 28
         targetSdk = 37
-        versionCode = 20303   // major·10000 + minor·100 + number of the upload (2.3beta1 = 20301, 2.3 = 20302, 2.3.1 = 20303)
-        versionName = "2.3.1"
+        versionCode = 20304   // major·10000 + minor·100 + number of the upload (2.3beta1 = 20301, 2.3 = 20302, 2.3.1 = 20303, 2.3.2 = 20304)
+        versionName = "2.3.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -132,6 +132,11 @@ tuned frequency to display the actual RF frequency.
 This feature helps when using hardware like an up-/downconverter that shifts the
 spectrum into a different frequency range.
 
+Changing the offset doesn't retune the SDR: the spectrum and the demodulated
+channel stay where they are, only their frequencies change. This also works
+while the analyzer is running, for example to correct an LNB's drift against a
+beacon.
+
 !!! tip "Example: Ham-It-Up"
     For the Ham-It-Up converter the frequency offset setting should
     be set to -125000000Hz. That means that the app will display the incoming
@@ -139,6 +144,12 @@ spectrum into a different frequency range.
     when tuning the app to 14MHz you see the signals that are actually
     incoming at 139MHz (this is where the 14MHz band is found after up-
     converting it with the Ham-It-Up converter).
+
+!!! tip "Example: LNB (QO-100)"
+    A satellite LNB with a 9750MHz local oscillator converts the QO-100
+    downlink at 10489.5MHz down to 739.5MHz. Set the frequency offset to
+    9750000000Hz and the app shows and tunes the satellite's frequencies
+    directly.
 
 
 ## RTL-SDR Specific Settings

@@ -185,6 +185,8 @@ internal fun DigitalTabComposable(
     channelFrequency: Long,
     /** Why digital modes aren't received right now, if they aren't - see DigitalAvailability.kt. */
     digitalNotice: DigitalNotice?,
+    /** The modes the installed RFA Digital demodulates - the mode sheet offers the others' update. */
+    supportedModes: Set<DigitalMode>,
     /** The digital trial's decoding time left while it counts, else null. */
     digitalTrialSecondsLeft: Int?,
     /** When the current capture session started. */
@@ -253,6 +255,7 @@ internal fun DigitalTabComposable(
             onOverloadPillClicked = { overloadMinimized = false },
             onOpenManual = digitalTabActions.onOpenManual,
             digitalNotice = digitalNotice,
+            supportedModes = supportedModes,
             onDigitalAction = digitalTabActions.onDigitalAction,
             trialSecondsLeft = digitalTrialSecondsLeft,
             onTrialClicked = digitalTabActions.onDigitalTrialClicked,

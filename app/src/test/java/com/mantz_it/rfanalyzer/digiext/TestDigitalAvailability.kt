@@ -1,6 +1,7 @@
 package com.mantz_it.rfanalyzer.digiext
 
 import com.mantz_it.rfanalyzer.ui.tabs.DemodulationMode
+import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -13,7 +14,7 @@ import org.junit.Test
  *
  * Module:      TestDigitalAvailability.kt
  * Description: The one state every digital entry point reads - nothing may start that silently
- *              receives nothing.
+ *              receives nothing, nor a mode the installed extension doesn't demodulate.
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -109,6 +110,57 @@ class TestDigitalAvailability {
         assertEquals(DemodulationMode.NFM, DemodulationMode.NFM.shownOrAnalog(digitalShown = false))
         assertFalse(DemodulationMode.RTTY.shown(digitalShown = false))
         assertTrue(DemodulationMode.AM.shown(digitalShown = false))
+    }
+
+    @Test
+    fun anExtensionWithoutTheListDemodulatesTheNineModesOfProtocol1() {
+        assertEquals(DigitalExtensionConnection.IPC_V1_MODES, DigitalExtensionConnection.parseSupportedModes(null))
+        assertEquals(9, DigitalExtensionConnection.IPC_V1_MODES.size)
+        // RFA Digital 1.0beta3's list: nothing changes
+        assertEquals(DigitalExtensionConnection.IPC_V1_MODES, DigitalExtensionConnection.parseSupportedModes("FT8,AX25,RDS,R09,RTTY,PSK31,ADSB,POCSAG,LORA"))
+    }
+
+    @Test
+    fun theListIsReadByNameAndNamesThisAppDoesntKnowAreLeftOut() {
+        assertEquals(emptySet<DigitalMode>(), DigitalExtensionConnection.parseSupportedModes(""))
+        assertEquals(setOf(DigitalMode.FT8, DigitalMode.AX25), DigitalExtensionConnection.parseSupportedModes("FT8,LRPT,AX25"))
+        assertEquals(setOf(DigitalMode.FT8, DigitalMode.POCSAG), DigitalExtensionConnection.parseSupportedModes(" FT8 , POCSAG,"))
+        assertEquals(setOf(DigitalMode.LORA), DigitalExtensionConnection.parseSupportedModes("lora,LORA"))
+    }
+
+    @Test
+    fun aModeTheExtensionDoesntDemodulateIsNeverBound() {
+        val all = DigitalExtensionConnection.IPC_V1_MODES
+        val withoutPocsag = all - DigitalMode.POCSAG
+        assertFalse(bindsExtension(DemodulationMode.POCSAG, false, { DigitalAvailability.READY }, { withoutPocsag }))
+        assertTrue(bindsExtension(DemodulationMode.FT8, false, { DigitalAvailability.READY }, { withoutPocsag }))
+        assertTrue(bindsExtension(DemodulationMode.POCSAG, false, { DigitalAvailability.LOCKED }, { all })) // the grace period
+        assertFalse(bindsExtension(DemodulationMode.POCSAG, false, { DigitalAvailability.NOT_INSTALLED }, { all }))
+        // Broadcast FM needs RDS only with Stereo & RDS
+        assertFalse(bindsExtension(DemodulationMode.WFM, true, { DigitalAvailability.READY }, { all - DigitalMode.RDS }))
+        assertTrue(bindsExtension(DemodulationMode.WFM, true, { DigitalAvailability.READY }, { all }))
+        // nothing is asked for a mode that doesn't need the extension
+        assertFalse(bindsExtension(DemodulationMode.NFM, true, { throw AssertionError("availability asked") }, { throw AssertionError("modes asked") }))
+        assertFalse(bindsExtension(DemodulationMode.WFM, false, { throw AssertionError("availability asked") }, { throw AssertionError("modes asked") }))
+    }
+
+    @Test
+    fun anUnsupportedModeAsksForTheExtensionsUpdate() {
+        val withoutPocsag = DigitalExtensionConnection.IPC_V1_MODES - DigitalMode.POCSAG
+        assertEquals(DigitalMode.POCSAG, unsupportedModeOf(DemodulationMode.POCSAG, false, withoutPocsag))
+        assertNull(unsupportedModeOf(DemodulationMode.FT8, false, withoutPocsag))
+        assertNull(unsupportedModeOf(DemodulationMode.NFM, false, emptySet()))
+        assertNull(unsupportedModeOf(DemodulationMode.WFM, false, emptySet()))
+        assertEquals(DigitalMode.RDS, unsupportedModeOf(DemodulationMode.WFM, true, emptySet()))
+
+        val notice = DigitalStatus(DigitalAvailability.READY, unsupportedMode = DigitalMode.POCSAG).notice()!!
+        assertTrue(notice.isError)
+        assertTrue(notice.text, notice.text.contains(DigitalMode.POCSAG.names.name))
+        assertEquals("com.mantz_it.rfanalyzer_digital", notice.action!!.playStorePackage())
+        // after the extension's own problems, before the license
+        assertEquals(DigitalAction.UPDATE_EXTENSION, DigitalStatus(DigitalAvailability.LOCKED, unsupportedMode = DigitalMode.POCSAG).notice()!!.action)
+        assertEquals(DigitalAction.INSTALL_EXTENSION, DigitalStatus(DigitalAvailability.NOT_INSTALLED, unsupportedMode = DigitalMode.POCSAG).notice()!!.action)
+        assertEquals(DigitalAction.UPDATE_APP, DigitalStatus(DigitalAvailability.UPDATE_APP, unsupportedMode = DigitalMode.POCSAG).notice()!!.action)
     }
 
     @Test

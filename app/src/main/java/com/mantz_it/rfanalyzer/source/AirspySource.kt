@@ -132,11 +132,9 @@ class AirspySource : UsbSdrSource<AirspyDevice>(UsbSdrType.AIRSPY, TAG, Signed16
     override val name: String
         get() = versionString ?: "Airspy"
 
-    override val maxFrequency: Long
-        get() = MAX_FREQUENCY + frequencyOffset
+    override val deviceMaxFrequency: Long get() = MAX_FREQUENCY
 
-    override val minFrequency: Long
-        get() = MIN_FREQUENCY + frequencyOffset
+    override val deviceMinFrequency: Long get() = MIN_FREQUENCY
 
     override val supportedSampleRates: IntArray
         get() = device?.getSupportedSampleRates()?.takeIf { it.isNotEmpty() }?.sorted()?.toIntArray() ?: intArrayOf(0)

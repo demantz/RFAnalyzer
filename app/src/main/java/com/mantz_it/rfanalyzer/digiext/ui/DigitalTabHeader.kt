@@ -125,6 +125,7 @@ fun DigitalTabHeader(
     onOpenManual: (subUrl: String) -> Unit,
     /** For the mode sheet - see DigitalAvailability.kt. */
     digitalNotice: DigitalNotice?,
+    supportedModes: Set<DigitalMode>,
     onDigitalAction: (DigitalAction) -> Unit,
     /** The digital trial's decoding time left while it counts (a line in the mode sheet; the pill
      *  above the drawer shows it everywhere). */
@@ -229,6 +230,7 @@ fun DigitalTabHeader(
             onQuickStop = onQuickStop,
             onHelp = { showModeSheet = false; onOpenManual("digital-tab.html#choosing-a-mode") },
             notice = digitalNotice,
+            supportedModes = supportedModes,
             onDigitalAction = onDigitalAction,
             trialSecondsLeft = trialSecondsLeft,
             onTrialClicked = { showModeSheet = false; onTrialClicked() },

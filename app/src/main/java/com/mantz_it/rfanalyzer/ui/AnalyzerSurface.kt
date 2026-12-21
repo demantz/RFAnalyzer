@@ -1197,6 +1197,8 @@ class AnalyzerSurface(context: Context,
         private var lastMaxDB: Float = 0f
         private var lastViewportFrequency: Long = 0
         private var lastViewportSampleRate: Long = 0
+        private var lastFftFrequency: Long = 0
+        private var lastFftSampleRate: Long = 0
         var stationListHasChanged = true   // indicates whether the station labels in the AnalyzerSurface have been changed recently and need to be redrawn
         var bandListHasChanged = true
 
@@ -1417,10 +1419,16 @@ class AnalyzerSurface(context: Context,
             val viewportSampleRate = viewportSampleRate.value
             val minDB = viewportVerticalScaleMin.value
             val maxDB = viewportVerticalScaleMax.value
-            if(viewportFrequency != lastViewportFrequency || viewportSampleRate != lastViewportSampleRate || minDB != lastMinDB || maxDB != lastMaxDB) {
+            // A row's pixels depend on both the viewport and the FFT's frequency and sample rate. These
+            // change separately: a changed Frequency Offset moves the viewport at once and the FFT's
+            // frequency with its next frame (the rows stay, only their frequencies change).
+            if(viewportFrequency != lastViewportFrequency || viewportSampleRate != lastViewportSampleRate || minDB != lastMinDB || maxDB != lastMaxDB
+                || frequency != lastFftFrequency || sampleRate != lastFftSampleRate) {
                 waterfallBufferDirtyMap.fill(true)
                 lastViewportFrequency = viewportFrequency
                 lastViewportSampleRate = viewportSampleRate
+                lastFftFrequency = frequency
+                lastFftSampleRate = sampleRate
                 lastMinDB = minDB
                 lastMaxDB = maxDB
             }

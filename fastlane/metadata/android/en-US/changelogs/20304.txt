@@ -1,0 +1,3 @@
+- Frequency offset (upconverter, LNB): offsets above 2.1 GHz were broken and are now fixed
+- RTL-SDR: no crash under some conditions when the stream ends or the dongle is unplugged; no freeze on a Stop right after Start
+- Mode dialog: every mode in view on a phone in landscape

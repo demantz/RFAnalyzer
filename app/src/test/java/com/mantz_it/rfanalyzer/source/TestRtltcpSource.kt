@@ -128,6 +128,30 @@ class TestRtltcpSource {
         assertEquals(emptyList<String>(), errors.toList())
     }
 
+    /** Behind a QO-100 LNB (AnalyzerService.applyFrequency: the offset first, then the frequency). */
+    @Test
+    fun behindAConverterTheServerIsTunedToTheFrequencyMinusTheOffset() {
+        val source = RtltcpSource("127.0.0.1", server.server.localPort)
+        source.frequencyOffset = 9_750_000_000
+        source.frequency = 10_489_500_000
+        source.sampleRate = 1_024_000
+        assertEquals(RtltcpSource.MIN_FREQUENCY + 9_750_000_000, source.minFrequency)
+        assertEquals(RtltcpSource.MAX_FREQUENCY + 9_750_000_000, source.maxFrequency)
+        assertTrue(source.open(mock(Context::class.java), callback))
+        assertTrue(ready.await(5, TimeUnit.SECONDS))
+        assertEquals(0x01 to 739_500_000, server.nextCommand())
+
+        // a trimmed offset only relabels; the moved frequency (AppStateRepository) then tunes the same
+        source.frequencyOffset = 9_749_990_000
+        assertEquals(10_489_490_000L, source.frequency)
+        source.frequency = 10_489_490_000
+        while (true) {
+            val command = server.nextCommand()
+            if (command.first == 0x01) { assertEquals(0x01 to 739_500_000, command); break }
+        }
+        source.close()
+    }
+
     @Test
     fun aNetworkStallLongerThanTheSocketTimeoutIsRiddenOut() {
         val source = RtltcpSource("127.0.0.1", server.server.localPort)

@@ -3,6 +3,8 @@
 #include <cstring>
 #include <cstdint>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <android/log.h>
@@ -61,11 +63,34 @@ static std::mutex g_nativeStateMutex;
 static std::atomic<bool> g_nativeCloseStarted{false};
 
 // The thread running the blocking rtlsdr_read_async(): unlike the other drivers, librtlsdr
-// has no RX thread of its own.
+// has no RX thread of its own. rtlsdr_cancel_async() only acts on a stream that is running, and
+// this thread starts it: a stop right after the start (a Stop tap while the stream comes up)
+// found nothing to cancel and waited for a stream that never ended (an ANR in 2.3.1). So the
+// thread doesn't start the stream once a stop was asked for, and stop_rx_locked() repeats the
+// cancel until the thread has ended.
 static std::thread* g_rxThread = nullptr;
+static std::atomic<bool> g_stopRequested{false};
+static std::mutex g_rxDoneMutex;
+static std::condition_variable g_rxDone;
+static bool g_rxRunning = false; // guarded by g_rxDoneMutex
 
 static inline bool is_close_started() {
     return g_nativeCloseStarted.load(std::memory_order_acquire);
+}
+
+// With g_nativeStateMutex held. Cancels until the RX thread has ended, then joins it.
+static void stop_rx_locked(rtlsdr_dev_t* device) {
+    if (g_rxThread == nullptr) return;
+    g_stopRequested.store(true, std::memory_order_release);
+    std::unique_lock<std::mutex> lock(g_rxDoneMutex);
+    while (g_rxRunning) {
+        if (device != nullptr) rtlsdr_cancel_async(device);
+        g_rxDone.wait_for(lock, std::chrono::milliseconds(50));
+    }
+    lock.unlock();
+    g_rxThread->join();
+    delete g_rxThread;
+    g_rxThread = nullptr;
 }
 
 // ============================================================
@@ -148,10 +173,7 @@ Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeClose(
     // could call back into a device pointer that rtlsdr_close() is about to free.
     if (g_rxThread != nullptr) {
         LOGI("nativeClose: RX still running, stopping it first");
-        rtlsdr_cancel_async(device);
-        g_rxThread->join();
-        delete g_rxThread;
-        g_rxThread = nullptr;
+        stop_rx_locked(device);
     }
 
     g_handoff.unbind(env);
@@ -365,6 +387,17 @@ static void rtlsdr_callback(unsigned char* buf, uint32_t len, void* ctx) {
 // as the stream.
 // ============================================================
 static void rtlsdr_rx_thread_func(rtlsdr_dev_t* device) {
+    // On every way out: the thread is done (stop_rx_locked() waits for this).
+    struct RxDone {
+        ~RxDone() {
+            {
+                std::lock_guard<std::mutex> lock(g_rxDoneMutex);
+                g_rxRunning = false;
+            }
+            g_rxDone.notify_all();
+        }
+    } rxDone;
+
     if (g_vm == nullptr) return;
 
     JNIEnv* env = nullptr;
@@ -373,9 +406,14 @@ static void rtlsdr_rx_thread_func(rtlsdr_dev_t* device) {
         return;
     }
 
-    LOGI("rtlsdr_rx_thread_func: starting rtlsdr_read_async");
-    int result = rtlsdr_read_async(device, rtlsdr_callback, nullptr, RTLSDR_BUF_NUM, RTLSDR_BUFFER_SIZE);
-    LOGI("rtlsdr_rx_thread_func: rtlsdr_read_async returned %d (%s)", result, libusb_error_name(result));
+    int result = 0;
+    if (g_stopRequested.load(std::memory_order_acquire)) {
+        LOGI("rtlsdr_rx_thread_func: stopped before the stream started");
+    } else {
+        LOGI("rtlsdr_rx_thread_func: starting rtlsdr_read_async");
+        result = rtlsdr_read_async(device, rtlsdr_callback, nullptr, RTLSDR_BUF_NUM, RTLSDR_BUFFER_SIZE);
+        LOGI("rtlsdr_rx_thread_func: rtlsdr_read_async returned %d (%s)", result, libusb_error_name(result));
+    }
 
     // Non-zero: librtlsdr gave up (device lost, persistent USB transfer errors); a stop
     // (rtlsdr_cancel_async()) returns 0. Tell the Kotlin side, so the app reports it
@@ -423,6 +461,11 @@ Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeStartRX(
 
     rtlsdr_reset_buffer(device);
 
+    g_stopRequested.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> doneLock(g_rxDoneMutex);
+        g_rxRunning = true;
+    }
     g_rxThread = new std::thread(rtlsdr_rx_thread_func, device);
 
     LOGI("nativeStartRX: RTL-SDR streaming started");
@@ -441,16 +484,7 @@ Java_com_mantz_1it_librtlsdr_RtlSdrDevice_nativeStopRX(
 
     std::lock_guard<std::mutex> lock(g_nativeStateMutex);
 
-    rtlsdr_dev_t* device = get_device_ptr(nativePtr);
-    if (device != nullptr) {
-        rtlsdr_cancel_async(device);
-    }
-
-    if (g_rxThread != nullptr) {
-        g_rxThread->join();
-        delete g_rxThread;
-        g_rxThread = nullptr;
-    }
+    stop_rx_locked(get_device_ptr(nativePtr));
 
     g_handoff.unbind(env);
 

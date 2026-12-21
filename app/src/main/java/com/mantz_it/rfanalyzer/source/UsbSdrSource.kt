@@ -25,7 +25,7 @@ abstract class UsbSdrSource<D : SampleStreamDevice>(
     usbType: UsbSdrType,
     protected val tag: String,
     protected val converter: IQConverter,
-) : IQSourceInterface {
+) : ConverterOffsetSource {
 
     companion object {
         // getPacket() checks this often whether a stream without packets has stopped
@@ -51,12 +51,18 @@ abstract class UsbSdrSource<D : SampleStreamDevice>(
     protected var tunedFrequency = 0L
         private set
 
-    /** Shifts the displayed frequencies against the tuned one (frequency converters). */
-    var frequencyOffset: Int = 0
+    override var frequencyOffset: Long = 0L
         set(value) {
             field = value
             converter.frequency = tunedFrequency + value
         }
+
+    /** The device's own tuning range, without [frequencyOffset]. */
+    protected abstract val deviceMinFrequency: Long
+    protected abstract val deviceMaxFrequency: Long
+
+    final override val minFrequency: Long get() = deviceMinFrequency + frequencyOffset
+    final override val maxFrequency: Long get() = deviceMaxFrequency + frequencyOffset
 
     // Serializes stream state changes (start/stop, a subclass' restart for a sample rate change)
     // with getPacket()'s check whether the stream stopped by itself.
@@ -172,7 +178,7 @@ abstract class UsbSdrSource<D : SampleStreamDevice>(
             noSamplesLogged = false
             Log.i(tag, "startSampling: $name at $deviceSampleRate Sps, $tunedFrequency Hz" +
                 settingsDescription().let { if (it.isEmpty()) "" else ", $it" } +
-                if (frequencyOffset != 0) " (frequency offset $frequencyOffset Hz)" else "")
+                if (frequencyOffset != 0L) " (frequency offset $frequencyOffset Hz)" else "")
             streamStats.start()
             samplingActive = true
             if (!d.startRX()) Log.e(tag, "startSampling: starting the stream failed.")

@@ -76,6 +76,7 @@ fun AnalyzerTabsComposable(
     val appVersion by appStateRepository.appVersion.stateFlow.collectAsState()
     val digitalStatus by mainViewModel.digitalStatus.collectAsState()
     val digitalNotice = digitalStatus.notice().takeIf { DigitalFeatures.shown }
+    val supportedDigitalModes by mainViewModel.supportedDigitalModes.collectAsState()
     val appBuildType by appStateRepository.appBuildType.stateFlow.collectAsState()
     val sourceType by appStateRepository.sourceType.stateFlow.collectAsState()
     val sourceName by appStateRepository.sourceName.stateFlow.collectAsState()
@@ -330,6 +331,7 @@ fun AnalyzerTabsComposable(
                     demodulationEnabled = demodulationEnabled,
                     demodulationMode = demodulationMode,
                     digitalNotice = digitalNotice.takeIf { usesDigitalExtension(demodulationMode, demodulationWfmStereoAndRdsEnabled) },
+                    supportedDigitalModes = supportedDigitalModes,
                     wfmStereoAndRdsEnabled = demodulationWfmStereoAndRdsEnabled,
                     wfmRdsPtyTable = demodulationWfmRdsPtyTable,
                     wfmRdsAutoIsRbds = RdsPtyTable.AUTO.isRbds(userLocation.countryCode),
@@ -369,9 +371,10 @@ fun AnalyzerTabsComposable(
                             filter = digitalTabFilter,
                             pagingItems = filteredPackets,
                             // Not "listening" while nothing can be decoded.
-                            liveMode = currentPacketMode.takeIf { analyzerRunning && digitalStatus.availability.decodes && digitalStatus.link != DigitalLink.FAILED },
+                            liveMode = currentPacketMode.takeIf { analyzerRunning && digitalStatus.availability.decodes && digitalStatus.link != DigitalLink.FAILED && digitalStatus.unsupportedMode == null },
                             channelFrequency = channelFrequency,
                             digitalNotice = digitalNotice,
+                            supportedModes = supportedDigitalModes,
                             digitalTrialSecondsLeft = digitalStatus.trialSecondsLeft,
                             sessionStartMs = sessionStartMs,
                             sourceClock = mainViewModel.sourceClock,

@@ -62,6 +62,7 @@ class FftProcessor(
     initialFftSize: Int,
     initialSampleRate: Long,
     initialFrequency: Long,
+    initialConverterOffset: Long,
     initialFftFramesPerSecond: Float,
     initialChannelFrequencyRange: Pair<Long, Long>,
     initialFftPaddingRatio: Float,
@@ -99,8 +100,18 @@ class FftProcessor(
     @Volatile
     var sampleRate: Long = initialSampleRate
 
+    /** The source's frequency and the converter offset in it (ConverterOffsetSource), in one value:
+     *  a frame sees both changes of a relabel or neither. */
+    private class Tuning(val frequency: Long, val converterOffset: Long)
+
     @Volatile
-    var frequency: Long = initialFrequency
+    private var tuning = Tuning(initialFrequency, initialConverterOffset)
+
+    /** The waterfall history moves with the device's frequency: not with a changed offset, which
+     *  only relabels the band. */
+    fun tune(frequency: Long, converterOffset: Long) {
+        tuning = Tuning(frequency, converterOffset)
+    }
 
     @Volatile
     var channelFrequencyRange: Pair<Long, Long> = initialChannelFrequencyRange
@@ -248,6 +259,7 @@ class FftProcessor(
         var magBytes = ByteArray(fftSize)
 
         var lastFrequency: Long? = null
+        var lastDeviceFrequency: Long? = null
         var lastSampleRate: Long? = null
         var lastAppliedAnalysisWindowSize = computeAnalysisWindowSize(fftSize, fftPaddingRatio)
 
@@ -258,7 +270,9 @@ class FftProcessor(
         while (!stopRequested) {
             val currentFftSize = fftSize
             val currentSampleRate = sampleRate
-            val currentFrequency = frequency
+            val currentTuning = tuning
+            val currentFrequency = currentTuning.frequency
+            val currentDeviceFrequency = currentTuning.frequency - currentTuning.converterOffset
             val currentAnalysisWindowSize = computeAnalysisWindowSize(currentFftSize, fftPaddingRatio)
             if (magBytes.size != currentFftSize || currentAnalysisWindowSize != lastAppliedAnalysisWindowSize) {
                 if (magBytes.size != currentFftSize) magBytes = ByteArray(currentFftSize)
@@ -345,8 +359,9 @@ class FftProcessor(
                     frequencyChanged || sampleRateChanged
 
                 val frequencyDiff =
-                    if (lastFrequency != null) lastFrequency - currentFrequency else 0L
+                    if (lastDeviceFrequency != null) lastDeviceFrequency - currentDeviceFrequency else 0L
                 lastFrequency = currentFrequency
+                lastDeviceFrequency = currentDeviceFrequency
                 lastSampleRate = currentSampleRate
 
                 // update waterfallBuffer if fftSize changed

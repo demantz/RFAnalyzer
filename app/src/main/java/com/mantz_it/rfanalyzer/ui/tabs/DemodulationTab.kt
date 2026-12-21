@@ -4,6 +4,9 @@ import com.mantz_it.rfanalyzer.digiext.rds.RdsPtyTable
 import com.mantz_it.rfanalyzer.digiext.DigitalAction
 import com.mantz_it.rfanalyzer.digiext.DigitalFeatures
 import com.mantz_it.rfanalyzer.digiext.DigitalNotice
+import com.mantz_it.rfanalyzer.digiext.digitalMode
+import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
+import androidx.compose.material3.TextButton
 import com.mantz_it.rfanalyzer.ui.composable.DigitalStatusNotice
 import android.content.Context
 import androidx.compose.animation.*
@@ -18,9 +21,11 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,8 +33,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -283,6 +289,9 @@ fun DemodulationTabComposable(
     demodulationMode: DemodulationMode,
     /** Why the selected mode's digital part isn't received, if it isn't - see DigitalAvailability.kt. */
     digitalNotice: DigitalNotice?,
+    /** The modes the installed RFA Digital demodulates: the mode picker offers the others with a
+     *  hint to update it. */
+    supportedDigitalModes: Set<DigitalMode> = DigitalMode.entries.toSet(),
     wfmStereoAndRdsEnabled: Boolean,
     wfmRdsPtyTable: RdsPtyTable,
     /** What [RdsPtyTable.AUTO] picks for the user's country. */
@@ -774,6 +783,8 @@ fun DemodulationTabComposable(
             onTabChanged = { modePickerShowDigitalTab = it },
             onModeSelected = demodulationTabActions.onDemodulationModeChanged,
             onDigitalTabClicked = demodulationTabActions.onDigitalTabClicked,
+            supportedDigitalModes = supportedDigitalModes,
+            onDigitalAction = demodulationTabActions.onDigitalAction,
             onDismiss = { showModePickerDialog = false }
         )
     }
@@ -804,6 +815,10 @@ private fun ModePickerDialog(
     onTabChanged: (Boolean) -> Unit,
     onModeSelected: (DemodulationMode) -> Unit,
     onDigitalTabClicked: (Context) -> Unit,
+    /** A digital mode not in it needs a newer RFA Digital: shown, but not selectable. */
+    supportedDigitalModes: Set<DigitalMode>,
+    /** "Update" on such a mode: RFA Digital's page in Google Play. */
+    onDigitalAction: (DigitalAction) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val showHelp = LocalShowHelp.current
@@ -815,120 +830,157 @@ private fun ModePickerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            tonalElevation = 8.dp,
-            modifier = Modifier
-                .fillMaxWidth(0.85f)
-                .fillMaxHeight(0.8f)
-        ) {
-            Column(Modifier.fillMaxSize().padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Demodulation",
-                        fontSize = 22.sp,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(all = 10.dp)
-                    )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Switch(
-                            checked = demodulationEnabled,
-                            onCheckedChange = { checked ->
-                                if (checked) {
-                                    onModeSelected(lastActiveMode)
-                                } else {
-                                    onModeSelected(DemodulationMode.OFF)
-                                    onDismiss()
-                                }
-                            }
+        // A phone in landscape leaves room for a single mode below the full header: there the
+        // header is one row and the modes are laid out in columns.
+        BoxWithConstraints(contentAlignment = Alignment.Center) {
+            val compact = maxHeight < 480.dp
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                tonalElevation = 8.dp,
+                modifier = Modifier
+                    .fillMaxWidth(0.85f)
+                    .fillMaxHeight(if (compact) 0.95f else 0.8f)
+            ) {
+                Column(Modifier.fillMaxSize().padding(if (compact) 12.dp else 16.dp)) {
+                    val title: @Composable () -> Unit = {
+                        Text(
+                            "Demodulation",
+                            fontSize = 22.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (compact) 0.dp else 10.dp)
                         )
-                        IconButton(onClick = onDismiss) {
-                            Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                    val helpButton: @Composable () -> Unit = {
+                        IconButton(
+                            onClick = { showHelp("demodulation.html#demodulation-mode") },
+                            modifier = Modifier.size(24.dp).padding(start = 2.dp)
+                        ) {
+                            Icon(Icons.Default.Help, contentDescription = "Help", modifier = Modifier.size(16.dp))
                         }
                     }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
-                ) {
-                    Text(
-                        "Choose a demodulation mode",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    IconButton(
-                        onClick = { showHelp("demodulation.html#demodulation-mode") },
-                        modifier = Modifier.size(24.dp).padding(start = 2.dp)
-                    ) {
-                        Icon(Icons.Default.Help, contentDescription = "Help", modifier = Modifier.size(16.dp))
-                    }
-                }
-
-                // While digital features are hidden, the list is the analog one alone.
-                if (DigitalFeatures.shown) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        SegmentedButton(
-                            shape = SegmentedButtonDefaults.itemShape(0, 2),
-                            onClick = { onTabChanged(false) },
-                            selected = !showDigitalTabInitially,
-                        ) {
-                            Text("Analog")
-                        }
-                        SegmentedButton(
-                            shape = SegmentedButtonDefaults.itemShape(1, 2),
-                            onClick = { onTabChanged(true); onDigitalTabClicked(context) },
-                            selected = showDigitalTabInitially,
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Digital", modifier = Modifier.padding(end = 6.dp))
-                                if (DIGITAL_TAB_IS_NEW) {
-                                    PacketBadge(label = "NEW", color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                val listedModes = if (showDigitalTabInitially && DigitalFeatures.shown) digitalModes else analogModes
-                LazyColumn(modifier = Modifier.weight(1f).alpha(if (demodulationEnabled) 1f else 0.5f)) {
-                    items(listedModes) { mode ->
-                        val selected = mode == demodulationMode
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onModeSelected(mode); onDismiss() }
-                                .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
-                                .padding(horizontal = 16.dp, vertical = 8.dp)
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.Bottom) {
-                                    Text(mode.displayName, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                                    if (mode.fullName.isNotEmpty()) {
-                                        Text(
-                                            " (${mode.fullName})",
-                                            fontSize = 12.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(start = 4.dp)
-                                        )
+                    val switchAndClose: @Composable () -> Unit = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(
+                                checked = demodulationEnabled,
+                                onCheckedChange = { checked ->
+                                    if (checked) {
+                                        onModeSelected(lastActiveMode)
+                                    } else {
+                                        onModeSelected(DemodulationMode.OFF)
+                                        onDismiss()
                                     }
                                 }
-                                Text(
-                                    mode.description,
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            )
+                            IconButton(onClick = onDismiss) {
+                                Icon(Icons.Default.Close, contentDescription = "Close")
                             }
-                            if (selected) {
-                                Icon(Icons.Default.Check, contentDescription = "Selected", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    // While digital features are hidden, the list is the analog one alone.
+                    val analogDigital: @Composable (Modifier) -> Unit = { modifier ->
+                        SingleChoiceSegmentedButtonRow(modifier = modifier) {
+                            SegmentedButton(
+                                shape = SegmentedButtonDefaults.itemShape(0, 2),
+                                onClick = { onTabChanged(false) },
+                                selected = !showDigitalTabInitially,
+                            ) {
+                                Text("Analog")
+                            }
+                            SegmentedButton(
+                                shape = SegmentedButtonDefaults.itemShape(1, 2),
+                                onClick = { onTabChanged(true); onDigitalTabClicked(context) },
+                                selected = showDigitalTabInitially,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Digital", modifier = Modifier.padding(end = 6.dp))
+                                    if (DIGITAL_TAB_IS_NEW) {
+                                        PacketBadge(label = "NEW", color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (compact) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                        ) {
+                            title()
+                            helpButton()
+                            if (DigitalFeatures.shown) analogDigital(Modifier.weight(1f).padding(horizontal = 16.dp))
+                            else Spacer(Modifier.weight(1f))
+                            switchAndClose()
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            title()
+                            switchAndClose()
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp)
+                        ) {
+                            Text(
+                                "Choose a demodulation mode",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            helpButton()
+                        }
+                        if (DigitalFeatures.shown) analogDigital(Modifier.fillMaxWidth())
+                    }
+
+                    val listedModes = if (showDigitalTabInitially && DigitalFeatures.shown) digitalModes else analogModes
+                    // One column in portrait; side by side where the dialog is wide
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 240.dp),
+                        modifier = Modifier.weight(1f).alpha(if (demodulationEnabled) 1f else 0.5f)
+                    ) {
+                        items(listedModes) { mode ->
+                            val selected = mode == demodulationMode
+                            val supported = !mode.isDigitalExtension || mode.digitalMode(stereoAndRdsEnabled = true) in supportedDigitalModes
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = supported) { onModeSelected(mode); onDismiss() }
+                                    .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                                    .padding(horizontal = 16.dp, vertical = if (compact) 6.dp else 8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.Bottom) {
+                                        Text(mode.displayName, fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                                            color = if (supported) Color.Unspecified else MaterialTheme.colorScheme.outline)
+                                        if (mode.fullName.isNotEmpty()) {
+                                            Text(
+                                                " (${mode.fullName})",
+                                                fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(start = 4.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        mode.description,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (!supported) Text("Needs a newer RFA Digital", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                                }
+                                if (!supported) {
+                                    TextButton(onClick = { onDigitalAction(DigitalAction.UPDATE_EXTENSION) }) { Text("Update") }
+                                } else if (selected) {
+                                    Icon(Icons.Default.Check, contentDescription = "Selected", tint = MaterialTheme.colorScheme.primary)
+                                }
                             }
                         }
                     }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -75,6 +76,8 @@ import com.mantz_it.rfanalyzer_ipc.digiext.DigitalMode
  *                opens the mode's page in the sheet to choose another: the Digital Stations list's
  *                entries for the user's area and the favorites, and the way to all the mode's
  *                bookmarks. The received mode offers Stop instead.
+ *              A mode the installed RFA Digital doesn't demodulate offers its update instead of
+ *              Start; its stored data can still be shown.
  *
  * @author Dennis Mantz
  * Copyright (C) 2026 Dennis Mantz
@@ -97,6 +100,8 @@ fun ModeSheet(
     onHelp: () -> Unit,
     /** Why nothing can be started right now (see DigitalAvailability.kt) - Start then explains it too. */
     notice: DigitalNotice?,
+    /** The modes the installed RFA Digital demodulates; the others offer its update instead of Start. */
+    supportedModes: Set<DigitalMode>,
     onDigitalAction: (DigitalAction) -> Unit,
     /** The digital trial's decoding time left while it counts, else null. */
     trialSecondsLeft: Int?,
@@ -161,6 +166,7 @@ fun ModeSheet(
                 val stored = counts?.get(mode)
                 val live = mode == liveMode
                 val startTarget = presets[mode]?.startTarget?.target
+                val supported = live || mode in supportedModes
                 ModeRow(
                     mode = mode,
                     storedLine = when {
@@ -170,13 +176,15 @@ fun ModeSheet(
                         else -> "${plural(stored.count, mode.names.packetOne, mode.names.packetMany)} stored · last ${formatAge(nowMs, stored.lastMs)} ago"
                     },
                     receivingLine = if (live) "Receiving on ${formatFrequency(channelFrequency)}" else null,
-                    startLine = if (!live) startTarget?.let { "Start: ${it.label} · ${formatFrequency(it.frequency)}" } else null,
+                    startLine = if (!live && supported) startTarget?.let { "Start: ${it.label} · ${formatFrequency(it.frequency)}" } else null,
                     shown = mode == shownMode,
                     live = live,
+                    supported = supported,
                     // The live mode is worth showing before its first packet has arrived.
                     onShow = { onShow(mode); onDismiss() }.takeIf { (stored?.count ?: 0) > 0 || live },
                     onStart = {
                         when {
+                            !supported -> { onDigitalAction(DigitalAction.UPDATE_EXTENSION); onDismiss() }
                             live -> { onQuickStop(); onDismiss() }
                             startTarget != null -> start(mode, startTarget)
                             else -> pageFor = mode
@@ -193,7 +201,8 @@ fun ModeSheet(
  * One mode: tapping the row shows its stored data ([onShow], null while there is none to show),
  * the button starts it, the chevron opens its stations. Separate targets because they differ in
  * weight - showing is free and undone by showing something else, starting retunes and ends whatever
- * was being received.
+ * was being received. A mode the installed RFA Digital doesn't demodulate (not [supported]) has
+ * "Update" (RFA Digital's page in Google Play) for a button and no stations.
  */
 @Composable
 private fun ModeRow(
@@ -203,6 +212,7 @@ private fun ModeRow(
     startLine: String?,
     shown: Boolean,
     live: Boolean,
+    supported: Boolean,
     onShow: (() -> Unit)?,
     onStart: () -> Unit,
     onChoose: () -> Unit,
@@ -241,6 +251,7 @@ private fun ModeRow(
             startLine?.let {
                 Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            if (!supported) Text("Needs a newer RFA Digital", fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, maxLines = 1)
         }
         if (shown) {
             Icon(
@@ -250,19 +261,26 @@ private fun ModeRow(
                 modifier = Modifier.padding(horizontal = 6.dp).size(20.dp),
             )
         }
-        if (live) {
-            OutlinedButton(onClick = onStart, contentPadding = PaddingValues(horizontal = 12.dp), border = outlinedButtonBorder(), modifier = Modifier.height(36.dp)) {
+        when {
+            !supported -> OutlinedButton(onClick = onStart, contentPadding = PaddingValues(horizontal = 12.dp), border = outlinedButtonBorder(), modifier = Modifier.height(36.dp)) {
+                Text("Update")
+            }
+            live -> OutlinedButton(onClick = onStart, contentPadding = PaddingValues(horizontal = 12.dp), border = outlinedButtonBorder(), modifier = Modifier.height(36.dp)) {
                 Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
                 Text("Stop", modifier = Modifier.padding(start = 4.dp))
             }
-        } else {
-            Button(onClick = onStart, contentPadding = PaddingValues(horizontal = 12.dp), modifier = Modifier.height(36.dp)) {
+            else -> Button(onClick = onStart, contentPadding = PaddingValues(horizontal = 12.dp), modifier = Modifier.height(36.dp)) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                 Text("Start", modifier = Modifier.padding(start = 4.dp))
             }
         }
-        IconButton(onClick = onChoose) {
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Choose a station")
+        // No stations for a mode that can't start; the space keeps the buttons in line.
+        if (supported) {
+            IconButton(onClick = onChoose) {
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Choose a station")
+            }
+        } else {
+            Spacer(Modifier.size(48.dp))
         }
     }
 }

@@ -178,11 +178,11 @@ class HydraSdrSource : UsbSdrSource<HydraSdrDevice>(UsbSdrType.HYDRASDR, TAG, Si
     override val name: String
         get() = deviceInfo?.let { "${it.boardName} (FW: ${it.firmwareVersion})" } ?: versionString ?: "HydraSDR"
 
-    override val maxFrequency: Long
-        get() = (deviceInfo?.maxFrequency ?: HydraSdrDeviceInfo.DEFAULT_MAX_FREQUENCY) + frequencyOffset
+    override val deviceMaxFrequency: Long
+        get() = deviceInfo?.maxFrequency ?: HydraSdrDeviceInfo.DEFAULT_MAX_FREQUENCY
 
-    override val minFrequency: Long
-        get() = (deviceInfo?.minFrequency ?: HydraSdrDeviceInfo.DEFAULT_MIN_FREQUENCY) + frequencyOffset
+    override val deviceMinFrequency: Long
+        get() = deviceInfo?.minFrequency ?: HydraSdrDeviceInfo.DEFAULT_MIN_FREQUENCY
 
     override val supportedSampleRates: IntArray
         get() = device?.getSupportedSampleRates()?.takeIf { it.isNotEmpty() }?.sorted()?.toIntArray() ?: intArrayOf(0)
